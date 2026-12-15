@@ -550,6 +550,36 @@ private fun LocalBackupTab(
             )
             SettingsDivider()
             SettingsRow(
+                title = stringResource(R.string.backup_data_memory),
+                trailing = {
+                    AppSwitch(
+                        checked = exportOptions.memories,
+                        onCheckedChange = { onUpdateOptions(exportOptions.copy(memories = it)) }
+                    )
+                }
+            )
+            SettingsDivider()
+            SettingsRow(
+                title = stringResource(R.string.backup_data_skills),
+                trailing = {
+                    AppSwitch(
+                        checked = exportOptions.skills,
+                        onCheckedChange = { onUpdateOptions(exportOptions.copy(skills = it)) }
+                    )
+                }
+            )
+            SettingsDivider()
+            SettingsRow(
+                title = stringResource(R.string.backup_data_plugins),
+                trailing = {
+                    AppSwitch(
+                        checked = exportOptions.plugins,
+                        onCheckedChange = { onUpdateOptions(exportOptions.copy(plugins = it)) }
+                    )
+                }
+            )
+            SettingsDivider()
+            SettingsRow(
                 title = stringResource(R.string.backup_data_workspace),
                 trailing = {
                     AppSwitch(
@@ -966,6 +996,9 @@ private fun buildImportSummary(context: android.content.Context, stats: RestoreS
     if (stats.todoItems > 0) appendLine(context.getString(R.string.backup_stat_todo_items, stats.todoItems))
     if (stats.mcpServers > 0) appendLine(context.getString(R.string.backup_stat_mcp_servers, stats.mcpServers))
     if (stats.globalPermissionRules > 0) appendLine(context.getString(R.string.backup_stat_permission_rules, stats.globalPermissionRules))
+    if (stats.memories > 0) appendLine(context.getString(R.string.backup_stat_memories, stats.memories))
+    if (stats.skills > 0) appendLine(context.getString(R.string.backup_stat_skills, stats.skills))
+    if (stats.pluginFiles > 0) appendLine(context.getString(R.string.backup_stat_plugin_files, stats.pluginFiles))
     if (stats.workspaceFiles > 0) appendLine(context.getString(R.string.backup_stat_workspace_files, stats.workspaceFiles))
     append(context.getString(R.string.backup_settings_covered))
 }

@@ -785,6 +785,9 @@
     <string name="backup_data_mcp">MCP 服务器</string>
     <string name="backup_data_permissions">授权规则</string>
     <string name="backup_data_app_settings">应用设置</string>
+    <string name="backup_data_memory">记忆</string>
+    <string name="backup_data_skills">技能</string>
+    <string name="backup_data_plugins">插件</string>
     <string name="backup_data_workspace">工作区文件</string>
     <string name="backup_workspace_git_hint">工作区文件建议通过 Git 提交备份，导出备份仅作备用</string>
     <string name="backup_password_label">口令（可选）</string>
@@ -799,6 +802,9 @@
     <string name="backup_stat_todo_items">· 待办项 %1$s 条</string>
     <string name="backup_stat_mcp_servers">· MCP 服务器 %1$s 个</string>
     <string name="backup_stat_permission_rules">· 全局授权规则 %1$s 条</string>
+    <string name="backup_stat_memories">· 记忆 %1$s 条</string>
+    <string name="backup_stat_skills">· 技能文件 %1$s 个</string>
+    <string name="backup_stat_plugin_files">· 插件文件 %1$s 个</string>
     <string name="backup_stat_workspace_files">· 工作区文件 %1$s 个</string>
     <string name="backup_settings_covered">主题、保活、日志、识图、同步偏好已覆盖</string>
     <string name="backup_restore_workspaces_title">恢复工作区</string>

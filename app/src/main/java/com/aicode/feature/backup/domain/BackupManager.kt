@@ -71,6 +71,12 @@ data class BackupOptions(
     val mcpServers: Boolean = true,
     val permissionRules: Boolean = true,
     val appSettings: Boolean = true,
+    /** 全局记忆（`~/.aicode/memory` 下的 `.md` 文件）。 */
+    val memories: Boolean = true,
+    /** 全局技能（`~/.aicode/skills` 下全部文件）。 */
+    val skills: Boolean = true,
+    /** 已安装插件本体与安装记录（不含插件自定义扩展数据区段，扩展区段走 pluginIds 通道）。 */
+    val plugins: Boolean = true,
     val workspaceFiles: Boolean = false
 )
 
@@ -83,6 +89,12 @@ data class RestoreStats(
     val todoItems: Int = 0,
     val mcpServers: Int = 0,
     val globalPermissionRules: Int = 0,
+    /** 还原的记忆文件数（`memory/` 下的 `.md`）。 */
+    val memories: Int = 0,
+    /** 还原的技能文件数（`skills/` 下全部文件）。 */
+    val skills: Int = 0,
+    /** 还原的插件本体文件数（`installed-plugins/` 下全部文件）。 */
+    val pluginFiles: Int = 0,
     val workspaceFiles: Int = 0
 ) {
     operator fun plus(other: RestoreStats) = RestoreStats(
@@ -94,6 +106,9 @@ data class RestoreStats(
         todoItems = todoItems + other.todoItems,
         mcpServers = mcpServers + other.mcpServers,
         globalPermissionRules = globalPermissionRules + other.globalPermissionRules,
+        memories = memories + other.memories,
+        skills = skills + other.skills,
+        pluginFiles = pluginFiles + other.pluginFiles,
         workspaceFiles = workspaceFiles + other.workspaceFiles
     )
 }

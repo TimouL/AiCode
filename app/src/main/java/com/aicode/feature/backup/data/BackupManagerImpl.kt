@@ -31,6 +31,7 @@ import com.aicode.feature.backup.domain.RestoreStats
 import com.aicode.feature.backup.domain.TodoItemDto
 import com.aicode.feature.backup.domain.WorkspaceBackupMeta
 import com.aicode.feature.backup.domain.toMetadata
+import com.aicode.feature.plugin.data.PluginRegistryStore
 import com.aicode.feature.plugin.runtime.PluginBackupArchiveService
 import com.aicode.feature.settings.data.local.dao.AIProviderDao
 import com.aicode.feature.settings.data.local.entity.AIProviderEntity
@@ -319,6 +320,21 @@ class BackupManagerImpl @Inject constructor(
                 TarArchiveOutputStream(gz).use { tar ->
                     tar.setLongFileMode(TarArchiveOutputStream.LONGFILE_GNU)
                     writeMetadataEntry(tar, buildMetadata(options))
+                    if (options.memories) {
+                        writeUserDirEntries(tar, MEMORY_PREFIX, "memory") { it.isFile && it.extension.equals("md", ignoreCase = true) }
+                    }
+                    if (options.skills) {
+                        writeUserDirEntries(tar, SKILLS_PREFIX, "skills") { it.isFile }
+                    }
+                    if (options.plugins) {
+                        // 已安装插件本体走独立前缀 installed-plugins/，避免与插件自定义备份区段 plugins/<id>/ 冲突；
+                        // 同时打包宿主侧 plugin-registry.json，确保换机还原后宿主能识别已装插件。
+                        writeUserDirEntries(tar, INSTALLED_PLUGINS_PREFIX, "plugins") { it.isFile }
+                        val registryFile = File(context.filesDir, FILE_PLUGIN_REGISTRY)
+                        if (registryFile.isFile) {
+                            writeTarFileEntry(tar, FILE_PLUGIN_REGISTRY, registryFile)
+                        }
+                    }
                     if (options.workspaceFiles) {
                         writeWorkspaceEntries(tar)
                     }
@@ -476,6 +492,27 @@ class BackupManagerImpl @Inject constructor(
             if (count > 0) WorkspaceBackupMeta(ws.name, count) else null
         }
 
+    /**
+     * 把容器用户目录（`filesDir/aicode/<dirName>`，绑定到容器 `/root/.aicode/<dirName>`）
+     * 下的文件按相对路径流式写入 tar；跳过符号链接，避免打包外部大文件或循环引用。
+     */
+    private fun writeUserDirEntries(
+        tar: TarArchiveOutputStream,
+        prefix: String,
+        dirName: String,
+        accept: (File) -> Boolean
+    ) {
+        val root = File(File(context.filesDir, "aicode"), dirName)
+        if (!root.isDirectory) return
+        root.walkTopDown().forEach { file ->
+            if (!file.isFile || !accept(file)) return@forEach
+            if (java.nio.file.Files.isSymbolicLink(file.toPath())) return@forEach
+            val rel = file.relativeTo(root).invariantSeparatorsPath
+            runCatching { writeTarFileEntry(tar, prefix + rel, file) }
+                .onFailure { FileLogger.w(TAG, "打包用户文件失败: $prefix$rel", it) }
+        }
+    }
+
     /** 第二遍：把各本地工作区文件写入 tar（`workspaces/<name>/<相对路径>`）。 */
     private fun writeWorkspaceEntries(tar: TarArchiveOutputStream) {
         backupLocalWorkspaces().forEach { ws ->
@@ -576,12 +613,27 @@ class BackupManagerImpl @Inject constructor(
                         FileLogger.i(TAG, "恢复待办 $count 条")
                         stats += RestoreStats(todoItems = count)
                     }
+                    FILE_PLUGIN_REGISTRY -> {
+                        restorePluginRegistry(tar)
+                    }
                     else -> {
                         when {
                             entry.name.startsWith(WORKSPACE_PREFIX) ->
                                 stats += restoreWorkspaceEntry(tar, entry.name, selectedWorkspaces, restoreMapping)
                             entry.name.startsWith(PLUGIN_PREFIX) ->
                                 restorePluginEntry(tar, entry, importedPlugins, pluginDirs, pluginBytes)
+                            entry.name.startsWith(MEMORY_PREFIX) ->
+                                if (restoreUserDirEntry(tar, entry, MEMORY_PREFIX, "memory")) {
+                                    stats += RestoreStats(memories = 1)
+                                }
+                            entry.name.startsWith(SKILLS_PREFIX) ->
+                                if (restoreUserDirEntry(tar, entry, SKILLS_PREFIX, "skills")) {
+                                    stats += RestoreStats(skills = 1)
+                                }
+                            entry.name.startsWith(INSTALLED_PLUGINS_PREFIX) ->
+                                if (restoreUserDirEntry(tar, entry, INSTALLED_PLUGINS_PREFIX, "plugins")) {
+                                    stats += RestoreStats(pluginFiles = 1)
+                                }
                         }
                     }
                 }
@@ -599,6 +651,66 @@ class BackupManagerImpl @Inject constructor(
             pluginArchive.cleanupImport(importedPlugins)
         }
     }
+
+    /**
+     * 把归档里的用户文件还原到 `filesDir/aicode/<dirName>/` 下。
+     * 先规范化路径并校验目标仍在根目录内，防止外部归档中的 `..` 路径逃逸。
+     */
+    private fun restoreUserDirEntry(
+        tar: TarArchiveInputStream,
+        entry: TarArchiveEntry,
+        prefix: String,
+        dirName: String
+    ): Boolean {
+        if (entry.isDirectory) return false
+        val root = File(File(context.filesDir, "aicode"), dirName)
+        val rel = entry.name.removePrefix(prefix)
+        if (rel.isBlank()) return false
+        val target = File(root, rel)
+        if (!isInside(root, target)) {
+            FileLogger.w(TAG, "跳过越界路径：${entry.name}")
+            return false
+        }
+        return runCatching {
+            target.parentFile?.mkdirs()
+            target.outputStream().use { out -> tar.copyTo(out) }
+            true
+        }.getOrElse {
+            FileLogger.w(TAG, "还原 ${entry.name} 失败：${it.message}")
+            false
+        }
+    }
+
+    /** 合并还原宿主侧插件安装记录（按 pluginId 合并，保留目标设备原有其它插件记录）。 */
+    private fun restorePluginRegistry(tar: TarArchiveInputStream) {
+        val tmp = createTempFile()
+        try {
+            tmp.outputStream().use { out -> tar.copyTo(out) }
+            val importedStore = PluginRegistryStore(tmp)
+            val imported = importedStore.load()
+            if (importedStore.loadFailed || imported.isEmpty()) return
+            val localStore = PluginRegistryStore(File(context.filesDir, FILE_PLUGIN_REGISTRY))
+            val local = localStore.load()
+            if (localStore.loadFailed) {
+                FileLogger.w(TAG, "本地插件安装记录已损坏，跳过合并以免覆盖")
+                return
+            }
+            val merged = (local.associateBy { it.id } + imported.associateBy { it.id }).values.toList()
+            localStore.save(merged)
+            FileLogger.i(TAG, "合并还原插件安装记录 ${imported.size} 条")
+        } catch (e: Exception) {
+            FileLogger.w(TAG, "还原插件安装记录失败：${e.message}")
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    /** [target] 是否确实位于 [root] 之内（防 `..` 逃逸）。 */
+    private fun isInside(root: File, target: File): Boolean = runCatching {
+        val r = root.canonicalFile
+        val t = target.canonicalFile
+        t == r || t.path.startsWith(r.path + File.separator)
+    }.getOrDefault(false)
 
     /**
      * 还原 `plugins/<pluginId>/<相对路径>` 区段：只写入选中的插件数据目录，
@@ -1021,6 +1133,9 @@ class BackupManagerImpl @Inject constructor(
         put("todoItems", todoItems)
         put("mcpServers", mcpServers)
         put("globalPermissionRules", globalPermissionRules)
+        put("memories", memories)
+        put("skills", skills)
+        put("pluginFiles", pluginFiles)
         put("workspaceFiles", workspaceFiles)
     }
 
@@ -1031,9 +1146,13 @@ class BackupManagerImpl @Inject constructor(
         const val FILE_SESSIONS = "chatSessions.jsonl"
         const val FILE_MESSAGES = "messages.jsonl"
         const val FILE_TODOS = "todoItems.jsonl"
+        const val FILE_PLUGIN_REGISTRY = "plugin-registry.json"
         const val FILE_LEGACY_SNAPSHOT = "snapshot.json"
         const val WORKSPACE_PREFIX = "workspaces/"
         const val PLUGIN_PREFIX = "plugins/"
+        const val MEMORY_PREFIX = "memory/"
+        const val SKILLS_PREFIX = "skills/"
+        const val INSTALLED_PLUGINS_PREFIX = "installed-plugins/"
         const val MAX_PLUGIN_FILE_BYTES = 8L * 1024 * 1024
         const val MAX_PLUGIN_TOTAL_BYTES = 64L * 1024 * 1024
     }
