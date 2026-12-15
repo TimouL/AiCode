@@ -66,6 +66,7 @@ import com.aicode.core.theme.Radius
 import com.aicode.core.theme.Spacing
 import com.aicode.core.ui.ImageViewerRequest
 import com.aicode.core.ui.LocalImageViewer
+import com.aicode.core.ui.LocalVideoPlayer
 import com.aicode.core.ui.THUMBNAIL_MAX_EDGE
 import com.aicode.core.ui.decodeSampledBitmap
 import com.aicode.feature.agent.presentation.QueuedRequest
@@ -78,6 +79,7 @@ import compose.icons.feathericons.Edit2
 import compose.icons.feathericons.FileText
 import compose.icons.feathericons.Image
 import compose.icons.feathericons.Menu
+import compose.icons.feathericons.Play
 import compose.icons.feathericons.X
 import compose.icons.feathericons.Zap
 import java.util.Base64
@@ -338,6 +340,20 @@ private fun PendingAttachmentPreviewItem(
                             viewerRequest?.let(viewer::show)
                         }
                 )
+            } else if (attachment.isVideoFile()) {
+                val videoPlayer = LocalVideoPlayer.current
+                val fallbackName = stringResource(R.string.common_file)
+                val playLabel = stringResource(
+                    R.string.chat_video_play,
+                    attachment.fileName.ifBlank { fallbackName }
+                )
+                FileAttachmentPreview(
+                    attachment = attachment,
+                    isVideo = true,
+                    modifier = Modifier.clickable(onClickLabel = playLabel) {
+                        videoPlayer.show(attachment.toVideoRequest())
+                    }
+                )
             } else {
                 FileAttachmentPreview(attachment = attachment)
             }
@@ -411,16 +427,20 @@ private fun ImageThumbnail(
 }
 
 @Composable
-private fun FileAttachmentPreview(attachment: PendingUploadAttachment) {
+private fun FileAttachmentPreview(
+    attachment: PendingUploadAttachment,
+    isVideo: Boolean = false,
+    modifier: Modifier = Modifier
+) {
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxSize()
             .padding(Spacing.xs),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
         Icon(
-            FeatherIcons.FileText,
+            if (isVideo) FeatherIcons.Play else FeatherIcons.FileText,
             contentDescription = null,
             tint = MaterialTheme.colorScheme.primary,
             modifier = Modifier.size(22.dp)
