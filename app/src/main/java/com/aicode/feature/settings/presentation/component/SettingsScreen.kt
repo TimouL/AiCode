@@ -1441,44 +1441,50 @@ fun SettingsScreen(
                     soundNotifyPath = soundNotifyPath,
                     onSetSoundNotifyPath = { viewModel.setSoundNotifyPath(it) }
                 )
-                SettingsSection.Providers -> ProvidersSection(
-                    providers = providers,
-                    selection = selectionFor(SettingsSection.Providers),
-                    onEdit = {
-                        editingProvider = it
-                        section = SettingsSection.ProviderEditor
-                    },
-                    onDelete = { viewModel.deleteProvider(it.id) },
-                    onReorder = { fromIndex, toIndex ->
-                        viewModel.reorderProviders(fromIndex, toIndex)
-                    },
-                    onBatchDelete = { ids -> viewModel.deleteProviders(ids) },
-                    onBatchSetEnabled = { ids, enabled -> viewModel.setProvidersEnabled(ids, enabled) }
-                )
-                SettingsSection.DefaultModels -> DefaultModelsSection(
-                    providers = providers,
-                    visionProviderId = visionProviderId,
-                    visionModel = visionModel,
-                    compactionProviderId = compactionProviderId,
-                    compactionModel = compactionModel,
-                    titleProviderId = titleProviderId,
-                    titleModel = titleModel,
-                    imageGenProviderId = imageGenProviderId,
-                    imageGenModel = imageGenModel,
-                    subagentTierSelections = subagentTierSelections,
-                    modelMetadata = modelMetadata,
-                    onLoadMetadata = { viewModel.loadAllModelMetadata() },
-                    onSelectVisionModel = { pid, m -> viewModel.setVisionModel(pid, m) },
-                    onClearVisionModel = { viewModel.clearVisionModel() },
-                    onSelectCompactionModel = { pid, m -> viewModel.setCompactionModel(pid, m) },
-                    onClearCompactionModel = { viewModel.clearCompactionModel() },
-                    onSelectTitleModel = { pid, m -> viewModel.setTitleModel(pid, m) },
-                    onClearTitleModel = { viewModel.clearTitleModel() },
-                    onSelectImageGenModel = { pid, m -> viewModel.setImageGenModel(pid, m) },
-                    onClearImageGenModel = { viewModel.clearImageGenModel() },
-                    onSelectSubagentTierModel = { tier, pid, m -> viewModel.setSubagentTierModel(tier, pid, m) },
-                    onClearSubagentTierModel = { tier -> viewModel.clearSubagentTier(tier) }
-                )
+                SettingsSection.Providers -> {
+                    LaunchedEffect(Unit) { viewModel.onModelSectionShown() }
+                    ProvidersSection(
+                        providers = providers,
+                        selection = selectionFor(SettingsSection.Providers),
+                        onEdit = {
+                            editingProvider = it
+                            section = SettingsSection.ProviderEditor
+                        },
+                        onDelete = { viewModel.deleteProvider(it.id) },
+                        onReorder = { fromIndex, toIndex ->
+                            viewModel.reorderProviders(fromIndex, toIndex)
+                        },
+                        onBatchDelete = { ids -> viewModel.deleteProviders(ids) },
+                        onBatchSetEnabled = { ids, enabled -> viewModel.setProvidersEnabled(ids, enabled) }
+                    )
+                }
+                SettingsSection.DefaultModels -> {
+                    LaunchedEffect(Unit) { viewModel.onModelSectionShown() }
+                    DefaultModelsSection(
+                        providers = providers,
+                        visionProviderId = visionProviderId,
+                        visionModel = visionModel,
+                        compactionProviderId = compactionProviderId,
+                        compactionModel = compactionModel,
+                        titleProviderId = titleProviderId,
+                        titleModel = titleModel,
+                        imageGenProviderId = imageGenProviderId,
+                        imageGenModel = imageGenModel,
+                        subagentTierSelections = subagentTierSelections,
+                        modelMetadata = modelMetadata,
+                        onLoadMetadata = { viewModel.loadAllModelMetadata() },
+                        onSelectVisionModel = { pid, m -> viewModel.setVisionModel(pid, m) },
+                        onClearVisionModel = { viewModel.clearVisionModel() },
+                        onSelectCompactionModel = { pid, m -> viewModel.setCompactionModel(pid, m) },
+                        onClearCompactionModel = { viewModel.clearCompactionModel() },
+                        onSelectTitleModel = { pid, m -> viewModel.setTitleModel(pid, m) },
+                        onClearTitleModel = { viewModel.clearTitleModel() },
+                        onSelectImageGenModel = { pid, m -> viewModel.setImageGenModel(pid, m) },
+                        onClearImageGenModel = { viewModel.clearImageGenModel() },
+                        onSelectSubagentTierModel = { tier, pid, m -> viewModel.setSubagentTierModel(tier, pid, m) },
+                        onClearSubagentTierModel = { tier -> viewModel.clearSubagentTier(tier) }
+                    )
+                }
                 SettingsSection.Mcp -> McpSection(
                     entries = mcpEntries,
                     statuses = mcpStatuses,
@@ -1601,48 +1607,54 @@ fun SettingsScreen(
                         }
                     )
                 }
-                SettingsSection.Container -> ContainerSection(
-                    profiles = containerProfiles,
-                    activeProfileId = activeProfileId,
-                    defaultContainerId = defaultContainerId,
-                    osMap = containerOsMap,
-                    showAddSheetExternal = showContainerAddSheet,
-                    onDismissAddSheet = { showContainerAddSheet = false },
-                    onSelect = { viewModel.setActiveContainerProfile(it) },
-                    pluginBackends = pluginExecutionBackends,
-                    activeBackendId = activeBackendId,
-                    onSelectPluginBackend = { viewModel.setActiveExecutionBackend(it) },
-                    onSetDefaultContainer = { viewModel.setDefaultContainerId(it) },
-                    onSaveCustom = { viewModel.saveCustomContainerProfile(it) },
-                    onEditCustom = { viewModel.editCustomContainerProfile(it) },
-                    onDeleteProfile = { viewModel.deleteContainerProfile(it) },
-                    onResetProfile = { profile ->
-                        // 重置与切换容器同等破坏性：rootfs 整体删掉，AI 会话与终端标签必须全部停掉，
-                        // 否则它们会继续读写正在被删的目录。
-                        onStopAllAndCloseTerminal()
-                        viewModel.resetContainer(profile)
-                    },
-                    resetState = containerReset,
-                    onRestoreBuiltin = { viewModel.restoreBuiltinAlpine() },
-                    remoteConnections = remoteConnections,
-                    onReorder = { fromIndex, toIndex ->
-                        viewModel.reorderContainerProfiles(fromIndex, toIndex)
-                    }
-                )
-                SettingsSection.ContainerDownloads -> ContainerImageDownloadSection(
-                    catalog = imageCatalog,
-                    imageVersions = imageVersions,
-                    state = imageDownload,
-                    downloadedImages = downloadedImages,
-                    sourceUnavailableIds = sourceUnavailableIds,
-                    selectedSourceName = viewModel.sourceDisplayName(selectedImageSource, languageTag),
-                    selection = selectionFor(SettingsSection.ContainerDownloads),
-                    onDownload = { entry -> viewModel.startContainerImageDownload(entry, selectedImageSource) },
-                    onCancel = { viewModel.cancelContainerImageDownload() },
-                    onImport = { entryId, fileUri -> viewModel.importDownloadedImage(entryId, fileUri) },
-                    onDelete = { entryId -> viewModel.deleteDownloadedImage(entryId) },
-                    onBatchDelete = { ids -> viewModel.deleteDownloadedImages(ids) }
-                )
+                SettingsSection.Container -> {
+                    LaunchedEffect(Unit) { viewModel.onImageSectionShown() }
+                    ContainerSection(
+                        profiles = containerProfiles,
+                        activeProfileId = activeProfileId,
+                        defaultContainerId = defaultContainerId,
+                        osMap = containerOsMap,
+                        showAddSheetExternal = showContainerAddSheet,
+                        onDismissAddSheet = { showContainerAddSheet = false },
+                        onSelect = { viewModel.setActiveContainerProfile(it) },
+                        pluginBackends = pluginExecutionBackends,
+                        activeBackendId = activeBackendId,
+                        onSelectPluginBackend = { viewModel.setActiveExecutionBackend(it) },
+                        onSetDefaultContainer = { viewModel.setDefaultContainerId(it) },
+                        onSaveCustom = { viewModel.saveCustomContainerProfile(it) },
+                        onEditCustom = { viewModel.editCustomContainerProfile(it) },
+                        onDeleteProfile = { viewModel.deleteContainerProfile(it) },
+                        onResetProfile = { profile ->
+                            // 重置与切换容器同等破坏性：rootfs 整体删掉，AI 会话与终端标签必须全部停掉，
+                            // 否则它们会继续读写正在被删的目录。
+                            onStopAllAndCloseTerminal()
+                            viewModel.resetContainer(profile)
+                        },
+                        resetState = containerReset,
+                        onRestoreBuiltin = { viewModel.restoreBuiltinAlpine() },
+                        remoteConnections = remoteConnections,
+                        onReorder = { fromIndex, toIndex ->
+                            viewModel.reorderContainerProfiles(fromIndex, toIndex)
+                        }
+                    )
+                }
+                SettingsSection.ContainerDownloads -> {
+                    LaunchedEffect(Unit) { viewModel.onImageSectionShown() }
+                    ContainerImageDownloadSection(
+                        catalog = imageCatalog,
+                        imageVersions = imageVersions,
+                        state = imageDownload,
+                        downloadedImages = downloadedImages,
+                        sourceUnavailableIds = sourceUnavailableIds,
+                        selectedSourceName = viewModel.sourceDisplayName(selectedImageSource, languageTag),
+                        selection = selectionFor(SettingsSection.ContainerDownloads),
+                        onDownload = { entry -> viewModel.startContainerImageDownload(entry, selectedImageSource) },
+                        onCancel = { viewModel.cancelContainerImageDownload() },
+                        onImport = { entryId, fileUri -> viewModel.importDownloadedImage(entryId, fileUri) },
+                        onDelete = { entryId -> viewModel.deleteDownloadedImage(entryId) },
+                        onBatchDelete = { ids -> viewModel.deleteDownloadedImages(ids) }
+                    )
+                }
                 SettingsSection.Proxy -> ProxySection(
                     config = proxyConfig,
                     testState = proxyTestState,

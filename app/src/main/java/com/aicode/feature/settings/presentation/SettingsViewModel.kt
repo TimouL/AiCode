@@ -886,10 +886,41 @@ class SettingsViewModel @Inject constructor(
     val remoteConnections: StateFlow<List<RemoteConnection>> = remoteRepository.getConnections()
         .stateIn(viewModelScope, kotlinx.coroutines.flow.SharingStarted.Eagerly, emptyList())
 
+    /** 镜像页/下载页是否已展示过，用于延迟版本探测与镜像目录刷新。 */
+    private val imageProbeEnabled = MutableStateFlow(false)
+
+    /** 是否已触发过镜像目录的网络刷新（同进程只刷一次）。 */
+    private var imageCatalogRefreshed = false
+
+    /** 是否已触发过模型元数据与提供商预设的网络刷新（同进程只刷一次）。 */
+    private var modelMetadataRefreshed = false
+
+    /** 「容器与镜像」/「镜像下载」页首次显示时调用：按需刷新镜像目录并启用版本探测。 */
+    fun onImageSectionShown() {
+        imageProbeEnabled.value = true
+        if (!imageCatalogRefreshed) {
+            imageCatalogRefreshed = true
+            viewModelScope.launch { runCatching { containerImageCatalog.refreshFromNetworkIfStale() } }
+        }
+    }
+
+    /** 「AI 供应商」「默认模型」页首次显示时调用：按需刷新模型元数据与提供商预设。 */
+    fun onModelSectionShown() {
+        if (modelMetadataRefreshed) return
+        modelMetadataRefreshed = true
+        viewModelScope.launch {
+            runCatching { modelMetadataService.refreshFromNetworkIfStale() }
+            runCatching {
+                com.aicode.feature.settings.data.local.ProviderPresetLibrary
+                    .refreshFromNetworkIfStale(context)
+            }
+        }
+    }
+
     init {
         // 先同步拿本地目录（内存 → 磁盘缓存 → 内置 assets），保证首帧就有列表、断网也不为空
         containerImageCatalog.load()
-        // 目录快照变化时同步刷新列表与源选项：启动预热从仓库拉到最新版本号后会在这里反映出来
+        // 目录快照变化时同步刷新列表与源选项：按需从仓库拉到最新版本号后会在这里反映出来
         viewModelScope.launch {
             containerImageCatalog.catalog.collect { data ->
                 _imageCatalog.value = data.images
@@ -915,18 +946,20 @@ class SettingsViewModel @Inject constructor(
             }.collect { _sourceUnavailableIds.value = it }
         }
         // 精确版本探测：Debian 之类的条目内置值只有主版本，而 rootfs 内容随上游滚动，
-        // 故按「当前源 + 当前架构」读版本文件补上补丁号。失败静默保留内置版本；
-        // 切源后重探（版本文件 URL 随源变化），collectLatest 顺带取消上一轮未完成的探测。
+        // 故按「当前源 + 当前架构」读版本文件补上补丁号。仅在进入镜像页后启动，
+        // 失败静默保留内置版本；切源后重探，collectLatest 顺带取消上一轮未完成的探测。
         viewModelScope.launch {
-            combine(_imageCatalog, _selectedImageSource) { entries, sourceId -> entries to sourceId }
-                .collectLatest { (entries, sourceId) ->
-                    _imageVersions.value = entries.mapNotNull { entry ->
-                        val url = containerImageCatalog.versionUrlFor(
-                            entry, sourceId, ContainerImageCatalog.CURRENT_ABI
-                        ) ?: return@mapNotNull null
-                        containerImageVersionProbe.probe(url)?.let { entry.id to it }
-                    }.toMap()
-                }
+            combine(imageProbeEnabled, _imageCatalog, _selectedImageSource) { enabled, entries, sourceId ->
+                Triple(enabled, entries, sourceId)
+            }.collectLatest { (enabled, entries, sourceId) ->
+                if (!enabled) return@collectLatest
+                _imageVersions.value = entries.mapNotNull { entry ->
+                    val url = containerImageCatalog.versionUrlFor(
+                        entry, sourceId, ContainerImageCatalog.CURRENT_ABI
+                    ) ?: return@mapNotNull null
+                    containerImageVersionProbe.probe(url)?.let { entry.id to it }
+                }.toMap()
+            }
         }
         // 公告按「内容哈希比对」判断是否弹出：首次（无哈希）或内容更新（哈希不一致）即弹。
         viewModelScope.launch {

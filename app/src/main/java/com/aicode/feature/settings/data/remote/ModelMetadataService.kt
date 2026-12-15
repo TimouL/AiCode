@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -36,6 +37,12 @@ class ModelMetadataService @Inject constructor(
 
     /** 串行化目录加载：并发的 resolve 会同时穿透 [cached] 未命中的空窗，各自把 5MB 目录读盘并解析一遍。 */
     private val catalogLock = Mutex()
+
+    /**
+     * 解析产物缓存：把已解析的 [Catalog] 直接落盘，冷启动时反序列化精简产物，
+     * 避免每次重复解析数 MB 的原始 JSON。
+     */
+    private val parsedCacheFile by lazy { java.io.File(context.filesDir, "model-catalog-parsed.json") }
 
     /** 统一拉取器：模型元数据从独立数据分支拉取，避免每日机器产物污染 main。 */
     private val repoFetcher = RepoDataFetcher(context, branch = MODELS_BRANCH)
@@ -90,20 +97,36 @@ class ModelMetadataService @Inject constructor(
                 details = "operation=$fetchStartedNs hasContent=${result is RepoDataFetcher.FetchResult.Success || result is RepoDataFetcher.FetchResult.FallbackDiskCache}"
             )
             val body = when (result) {
-                is RepoDataFetcher.FetchResult.Success -> result.content
+                // fromCache=true 表示原始 JSON 未变化（12h 有效期内或 304），已有内存或落盘解析缓存时直接跳过重解析。
+                is RepoDataFetcher.FetchResult.Success -> {
+                    if (result.fromCache && (cached != null || parsedCacheFile.isFile)) {
+                        return@withContext
+                    }
+                    result.content
+                }
                 is RepoDataFetcher.FetchResult.FallbackDiskCache -> result.content
                 else -> null
             } ?: return@withContext
             if (body.isBlank()) return@withContext
             // 解析放在锁外：持锁解析 5MB 目录会让同时进来的 resolve（发送消息前的必经路径）一直排队。
-            runCatching { parseCatalogWithDiagnostics(body, "refresh").also { fresh -> catalogLock.withLock { cached = fresh } } }
+            runCatching {
+                parseCatalogWithDiagnostics(body, "refresh").also { fresh ->
+                    catalogLock.withLock { cached = fresh }
+                    writeParsedCache(fresh)
+                }
+            }
                 .onFailure { FileLogger.w(TAG, "解析模型元数据失败", it) }
         }
     }
 
-    /** 纯只读链路：内存 → 本仓库磁盘缓存 → 内置 assets → 空目录（由调用方回退默认值），绝不发网络请求。 */
+    /** 纯只读链路：内存 → 解析产物缓存 → 本仓库磁盘缓存 → 内置 assets → 空目录（由调用方回退默认值），绝不发网络请求。 */
     private suspend fun loadCatalog(): Catalog = catalogLock.withLock {
         cached?.let { return it }
+
+        readParsedCache()?.let {
+            cached = it
+            return it
+        }
 
         val readStartedNs = System.nanoTime()
         FileLogger.memoryCheckpoint(TAG, "catalog.disk.start", details = "operation=$readStartedNs")
@@ -117,17 +140,59 @@ class ModelMetadataService @Inject constructor(
         diskBody?.let { body ->
             runCatching { parseCatalogWithDiagnostics(body, "disk") }.getOrNull()?.let {
                 cached = it
+                writeParsedCache(it)
                 return it
             }
         }
 
         loadCatalogFromAssets()?.let {
             cached = it
+            writeParsedCache(it)
             return it
         }
 
         return Catalog(emptyMap(), emptyMap())
     }
+
+    /**
+     * 读解析产物缓存；文件不存在、版本不符或内容损坏都返回 null（退回原始 JSON 解析）。
+     * 只持久化原始大小写表，lowercase 索引由它推导，省去一半磁盘与内存占用。
+     */
+    private fun readParsedCache(): Catalog? = runCatching {
+        if (!parsedCacheFile.isFile) return@runCatching null
+        val text = parsedCacheFile.readText()
+        if (text.isBlank()) return@runCatching null
+        val wrapper = json.decodeFromString(ParsedCache.serializer(), text)
+        if (wrapper.version != PARSED_CACHE_VERSION) return@runCatching null
+        Catalog(
+            byProvider = wrapper.byProvider,
+            lowerByProvider = wrapper.byProvider.mapValues { (_, models) ->
+                models.mapKeys { (id, _) -> id.lowercase() }
+            }
+        )
+    }.onFailure { FileLogger.w(TAG, "读取模型目录解析缓存失败，退回原始解析", it) }.getOrNull()
+
+    /** 原子写解析产物缓存；失败不影响功能，仅下次重新解析。 */
+    private fun writeParsedCache(catalog: Catalog) {
+        runCatching {
+            val encoded = json.encodeToString(
+                ParsedCache.serializer(),
+                ParsedCache(PARSED_CACHE_VERSION, catalog.byProvider)
+            )
+            val tmp = java.io.File(parsedCacheFile.parentFile, "${parsedCacheFile.name}.tmp")
+            tmp.writeText(encoded)
+            if (!tmp.renameTo(parsedCacheFile)) {
+                parsedCacheFile.writeText(encoded)
+                tmp.delete()
+            }
+        }.onFailure { FileLogger.w(TAG, "写模型目录解析缓存失败", it) }
+    }
+
+    @Serializable
+    private data class ParsedCache(
+        val version: Int,
+        val byProvider: Map<String, Map<String, ModelMetadata>>
+    )
 
     private fun loadCatalogFromAssets(): Catalog? = runCatching {
         val readStartedNs = System.nanoTime()
@@ -186,6 +251,9 @@ class ModelMetadataService @Inject constructor(
     )
 
     companion object {
+        /** 解析产物缓存结构版本：字段变化时递增，旧缓存自动失效。 */
+        private const val PARSED_CACHE_VERSION = 1
+
         /** reasoning_options 数组（统一成 JsonObject 列表，非数组/空返回空表）。 */
         private fun reasoningOptionEntries(reasoningOptions: JsonElement?): List<JsonObject> =
             reasoningOptions?.takeIf { it !is JsonNull }
