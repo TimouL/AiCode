@@ -723,6 +723,25 @@ fun AIChatPanel(
         handlePickedAttachments(uris, images = true)
     }
 
+    // 其他应用分享进来的文件：等工作区完成异步初始化后再加入待发送附件，
+    // 否则冷启动分享会在工作区尚未就绪时被当成「未选择工作区」直接丢弃。
+    val workspaceInitializing = workspaceViewModel?.isInitializing?.collectAsStateWithLifecycle()?.value ?: false
+    val sharedFiles by viewModel.pendingSharedFiles.collectAsStateWithLifecycle()
+    LaunchedEffect(sharedFiles, workspaceInitializing) {
+        val request = sharedFiles ?: return@LaunchedEffect
+        if (workspaceInitializing) return@LaunchedEffect
+        viewModel.consumeSharedFiles()
+        if (request.text.isNotBlank()) {
+            // 纯文本分享当作输入：追加到已有草稿后面，不覆盖用户已经写的内容
+            val existing = inputText.trimEnd()
+            viewModel.updateInputDraft(
+                if (existing.isEmpty()) request.text else existing + "\n\n" + request.text
+            )
+        }
+        if (request.images.isNotEmpty()) handlePickedAttachments(request.images, images = true)
+        if (request.files.isNotEmpty()) handlePickedAttachments(request.files, images = false)
+    }
+
     // 拍照：输出到 cache 临时文件（FileProvider 授权 uri），拍完按图片附件处理。
     var cameraPhotoUri by remember { mutableStateOf<Uri?>(null) }
     val takePictureLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->

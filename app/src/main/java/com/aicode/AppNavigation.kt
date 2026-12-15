@@ -53,6 +53,7 @@ import androidx.navigation.compose.rememberNavController
 import com.aicode.core.ui.EndModalDrawer
 import com.aicode.core.ui.ImageSource
 import com.aicode.core.ui.ImageViewerHost
+import com.aicode.core.ui.ImageViewerPage
 import com.aicode.core.ui.ImageViewerRequest
 import com.aicode.core.ui.LocalImageViewer
 import com.aicode.core.ui.PAGE_MOTION_MS
@@ -462,6 +463,18 @@ fun AppNavigation(
         if (paneKind == WorkbenchPaneKind.EDITOR) closeEditorSurface() else paneKind = WorkbenchPaneKind.NONE
     }
 
+    // 其他应用分享文件过来：回到聊天页并收起遮住它的抽屉，聊天面板随后把文件加入待发送附件
+    val pendingSharedFiles by agentViewModel.pendingSharedFiles.collectAsStateWithLifecycle()
+    LaunchedEffect(pendingSharedFiles) {
+        if (pendingSharedFiles == null) return@LaunchedEffect
+        navController.navigate("chat") {
+            popUpTo("chat") { inclusive = false }
+            launchSingleTop = true
+        }
+        if (!permanentDrawer) scope.launch { drawerState.close() }
+        if (rightDrawerState.isOpen) scope.launch { rightDrawerState.close() }
+    }
+
     // 大屏常驻侧栏展开时，返回键先收起侧栏而不是直接退出应用（与窄窗抽屉的返回键行为对齐）。
     // 右抽屉/左抽屉打开时让位给抽屉关闭，不能抢返回事件。
     BackHandler(
@@ -508,7 +521,7 @@ fun AppNavigation(
         val ext = name.substringAfterLast('.', "").lowercase()
         when {
             ext in PREVIEWABLE_IMAGE_EXTS -> drawerImageViewerState.show(
-                ImageViewerRequest(listOf(ImageSource.ContainerPath(path)), name)
+                ImageViewerRequest.single(ImageViewerPage(listOf(ImageSource.ContainerPath(path)), name))
             )
             ext in INSTALLABLE_APK_EXTS -> scope.launch {
                 openSentAttachment(

@@ -1,5 +1,7 @@
 package com.aicode
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
@@ -10,6 +12,7 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.core.content.IntentCompat
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
@@ -46,6 +49,8 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import com.aicode.core.share.SharedFileReceiver
+import com.aicode.core.share.SharedFileRequest
 import com.aicode.core.theme.AIEditorTheme
 import com.aicode.core.theme.AppThemePreset
 import com.aicode.core.theme.ThemeIconSet
@@ -124,6 +129,10 @@ class MainActivity : ComponentActivity() {
     @Inject
     lateinit var editorEditSessions: EditorEditSessionRegistry
 
+    /** 其他应用分享进来的文件：Activity 接收后存在进程级缓冲区，由聊天面板取走加入待发送附件。 */
+    @Inject
+    lateinit var sharedFileReceiver: SharedFileReceiver
+
     private var lastStoppedElapsedMs: Long = 0L
     private val touchLockActiveFlow = MutableStateFlow(false)
     private var savedScreenBrightness: Float? = null
@@ -161,6 +170,7 @@ class MainActivity : ComponentActivity() {
         // 绘制到系统状态栏/导航栏之下，让应用背景与系统栏融为一体（消除割裂的色块）。
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        handleShareIntent(intent)
 
         touchLockActiveFlow.value = savedInstanceState?.getBoolean(KEY_TOUCH_LOCK_ACTIVE) ?: false
         if (savedInstanceState?.containsKey(KEY_SAVED_BRIGHTNESS) == true) {
@@ -350,6 +360,42 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         browserManager.setAppForeground(true)
         (applicationContext as? AIEditorApp)?.syncSshKeepalive()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    /**
+     * 接收其他应用分享的文件（ACTION_SEND / ACTION_SEND_MULTIPLE），按 MIME 分为图片与普通文件两组。
+     *
+     * 处理后把 action 改掉：Activity 因语言切换等原因 recreate 时 intent 会再次送到 onCreate，
+     * 不改就会把同一批文件重复加入待发送区。
+     */
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent == null) return
+        val action = intent.action
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+        val uris = if (action == Intent.ACTION_SEND) {
+            listOfNotNull(IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java))
+        } else {
+            IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
+                .filterNotNull()
+        }
+        val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        if (uris.isEmpty() && text.isEmpty()) return
+        intent.action = Intent.ACTION_MAIN
+        intent.removeExtra(Intent.EXTRA_STREAM)
+        intent.removeExtra(Intent.EXTRA_TEXT)
+
+        val images = mutableListOf<Uri>()
+        val files = mutableListOf<Uri>()
+        uris.forEach { uri ->
+            if (contentResolver.getType(uri)?.startsWith("image/") == true) images += uri else files += uri
+        }
+        sharedFileReceiver.submit(SharedFileRequest(images = images, files = files, text = text))
     }
 
     override fun onResume() {

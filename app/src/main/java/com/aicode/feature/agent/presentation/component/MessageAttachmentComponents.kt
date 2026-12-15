@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -22,12 +23,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -36,6 +40,7 @@ import com.aicode.R
 import com.aicode.core.theme.Brand
 import com.aicode.core.theme.Radius
 import com.aicode.core.theme.Spacing
+import com.aicode.core.ui.ImageViewerRequest
 import com.aicode.core.ui.LocalImageViewer
 import com.aicode.core.ui.ThumbnailCache
 import com.aicode.core.util.ApkInstaller
@@ -43,10 +48,13 @@ import com.aicode.feature.agent.presentation.AgentAttachment
 import com.aicode.feature.workspace.domain.FileAccessProvider
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.ChevronRight
+import compose.icons.feathericons.Download
 import compose.icons.feathericons.FileText
 import compose.icons.feathericons.Image
+import compose.icons.feathericons.Share2
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** 附件缩略图边长：一行一个文件时左侧的小图，够看清是截图还是照片即可。 */
@@ -67,14 +75,34 @@ internal fun MessageAttachmentList(
     attachments: List<AgentAttachment>,
     onClick: ((AgentAttachment) -> Unit)? = null
 ) {
+    val viewerPages = remember(attachments) {
+        attachments.map { attachment ->
+            if (attachment.isImage && !attachment.hasExternalSource) attachment.toViewerPage() else null
+        }
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(top = Spacing.xs),
         verticalArrangement = Arrangement.spacedBy(Spacing.xs)
     ) {
-        attachments.forEach { attachment ->
-            MessageAttachmentRow(attachment = attachment, onClick = onClick)
+        attachments.forEachIndexed { index, attachment ->
+            MessageAttachmentRow(
+                attachment = attachment,
+                onClick = onClick,
+                viewerRequest = viewerPages[index]?.let { page ->
+                    val pages = viewerPages.filterNotNull()
+                    // 一条消息里只有一张图时不必分页；多张时点哪张就定位到哪张，可左右滑浏览
+                    if (pages.size == 1) {
+                        ImageViewerRequest.single(page)
+                    } else {
+                        ImageViewerRequest(
+                            pages = pages,
+                            initialIndex = viewerPages.subList(0, index).count { it != null }
+                        )
+                    }
+                }
+            )
         }
     }
 }
@@ -82,14 +110,21 @@ internal fun MessageAttachmentList(
 @Composable
 private fun MessageAttachmentRow(
     attachment: AgentAttachment,
-    onClick: ((AgentAttachment) -> Unit)? = null
+    onClick: ((AgentAttachment) -> Unit)? = null,
+    viewerRequest: ImageViewerRequest? = null
 ) {
+    // 非外部源的图片附件单独走 4:3 大图块 + 保存/分享操作行；外部会话源仍走原行式布局以保留 externalOpener 语义。
+    if (attachment.isImage && !attachment.hasExternalSource) {
+        ImageAttachmentBlock(attachment = attachment, viewerRequest = viewerRequest)
+        return
+    }
+
     val viewer = LocalImageViewer.current
     val externalOpener = LocalAttachmentOpener.current
     val handler: (() -> Unit)? = if (attachment.hasExternalSource) {
         { externalOpener.open(attachment) }
-    } else if (attachment.isImage) {
-        { viewer.show(attachment.toViewerRequest()) }
+    } else if (attachment.isImage && viewerRequest != null) {
+        { viewer.show(viewerRequest) }
     } else if (onClick != null) {
         { onClick(attachment) }
     } else {
@@ -325,4 +360,162 @@ private fun isApk(attachment: AgentAttachment): Boolean {
     if (attachment.mimeType.equals("application/vnd.android.package-archive", ignoreCase = true)) return true
     val name = attachment.fileName.lowercase()
     return name.endsWith(".apk") || name.endsWith(".apks") || name.endsWith(".xapk")
+}
+
+/**
+ * 图片附件：4:3 大图块 + 保存/分享操作行。
+ *
+ * 固定 4:3 + ContentScale.Crop 让同消息多图拥有统一视觉重量，点开全屏查看器按原比例缩放与左右翻页。
+ */
+@Composable
+private fun ImageAttachmentBlock(
+    attachment: AgentAttachment,
+    viewerRequest: ImageViewerRequest?
+) {
+    val context = LocalContext.current
+    val viewer = LocalImageViewer.current
+    val scope = rememberCoroutineScope()
+    val file = remember(attachment.localPath) {
+        attachment.localPath.takeIf { it.isNotBlank() }?.let { File(it) }
+    }
+
+    val bitmap by produceState<ImageBitmap?>(initialValue = null, attachment.localPath) {
+        val path = attachment.localPath
+        if (path.isBlank()) return@produceState
+        value = ThumbnailCache.peek(path)
+            ?: withContext(Dispatchers.IO) { ThumbnailCache.load(path) }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = Spacing.xs),
+        verticalArrangement = Arrangement.spacedBy(Spacing.xs)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(Radius.md),
+            color = chatMutedSurfaceColor(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(Radius.md))
+                .clickable(
+                    onClickLabel = stringResource(R.string.chat_attachment_preview, attachment.fileName)
+                ) {
+                    viewer.show(viewerRequest ?: ImageViewerRequest.single(attachment.toViewerPage()))
+                }
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(4f / 3f),
+                contentAlignment = Alignment.Center
+            ) {
+                val current = bitmap
+                if (current != null) {
+                    ComposeImage(
+                        bitmap = current,
+                        contentDescription = attachment.fileName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(
+                        FeatherIcons.Image,
+                        contentDescription = null,
+                        tint = Brand.IconGray,
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
+            }
+        }
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(Spacing.lg),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            AttachmentAction(
+                icon = FeatherIcons.Download,
+                label = stringResource(R.string.chat_attachment_save),
+                onClick = {
+                    val src = file
+                    if (src == null || !src.exists()) {
+                        Toast.makeText(
+                            context,
+                            context.getString(R.string.chat_attachment_missing),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        scope.launch {
+                            val ok = ImageAttachmentActions.saveToGallery(
+                                context = context,
+                                source = src,
+                                displayName = attachment.fileName.ifBlank { "aicode-image.jpg" },
+                                mimeType = attachment.mimeType
+                            ) != null
+                            Toast.makeText(
+                                context,
+                                context.getString(
+                                    if (ok) R.string.chat_attachment_saved
+                                    else R.string.chat_attachment_save_failed
+                                ),
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                }
+            )
+            AttachmentAction(
+                icon = FeatherIcons.Share2,
+                label = stringResource(R.string.chat_attachment_share),
+                onClick = {
+                    val src = file
+                    if (src == null || !src.exists()) {
+                        Toast.makeText(
+                            context,
+                            context.getString(R.string.chat_attachment_missing),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        scope.launch {
+                            ImageAttachmentActions.share(
+                                context = context,
+                                source = src,
+                                mimeType = attachment.mimeType,
+                                chooserTitle = context.getString(R.string.chat_attachment_share)
+                            )
+                        }
+                    }
+                }
+            )
+        }
+    }
+}
+
+/** 图片下方的轻量文字操作按钮：图标 + 短标签。 */
+@Composable
+private fun AttachmentAction(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(Radius.sm))
+            .clickable(onClick = onClick)
+            .padding(horizontal = Spacing.xs, vertical = Spacing.xs),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Spacing.xs)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(14.dp)
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
 }

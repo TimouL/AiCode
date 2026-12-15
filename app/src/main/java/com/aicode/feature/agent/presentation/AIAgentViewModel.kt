@@ -15,6 +15,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.aicode.MainActivity
 import com.aicode.R
+import com.aicode.core.share.SharedFileReceiver
+import com.aicode.core.share.SharedFileRequest
 import com.aicode.core.util.FileLogger
 import com.aicode.core.util.GitIgnoreMatcher
 import com.aicode.core.util.toUserMessage
@@ -231,12 +233,18 @@ class AIAgentViewModel @Inject constructor(
     private val externalSessionService: ExternalSessionService,
     private val externalSessionQuestionService: ExternalSessionQuestionService,
     private val pluginObservations: PluginObservationEvents,
+    private val sharedFileReceiver: SharedFileReceiver,
     @param:ApplicationContext private val context: Context
 ) : ViewModel(), SlashCommandContext {
 
     private val streamingAssistantOwner = Any()
     private val _currentSessionId = MutableStateFlow<String?>(null)
     val currentSessionId: StateFlow<String?> = _currentSessionId.asStateFlow()
+
+    /** 其他应用分享进来的待处理文件，由聊天面板取走后清空。 */
+    val pendingSharedFiles: StateFlow<SharedFileRequest?> = sharedFileReceiver.pending
+
+    fun consumeSharedFiles() = sharedFileReceiver.consume()
     private val _isLoadingSessions = MutableStateFlow(false)
     val isLoadingSessions: StateFlow<Boolean> = _isLoadingSessions.asStateFlow()
     private var restoreSavedSessionOnInitialWorkspace = false

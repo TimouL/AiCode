@@ -2,6 +2,7 @@ package com.aicode.feature.agent.presentation.component
 
 import androidx.compose.ui.graphics.ImageBitmap
 import com.aicode.core.ui.ImageSource
+import com.aicode.core.ui.ImageViewerPage
 import com.aicode.core.ui.ImageViewerRequest
 import com.aicode.core.ui.decodeSampledBitmap
 import com.aicode.core.util.FileLogger
@@ -50,12 +51,12 @@ private fun decodeExistingFile(file: File, maxEdge: Int, maxPixels: Long): Image
 }
 
 /**
- * 待发送图片附件的查看请求。
+ * 待发送图片附件的查看页。
  *
  * `localPath` 优先、base64 兜底：`decodeByteArray` 要完整 byte[] 常驻，加上本来就压在内存里的
  * base64 字符串（UTF-16 实占两倍），一张 5MB 的图瞬时要多吃十几 MB；从磁盘解码没这份开销。
  */
-internal fun PendingUploadAttachment.toViewerRequest(): ImageViewerRequest = ImageViewerRequest(
+internal fun PendingUploadAttachment.toViewerPage(): ImageViewerPage = ImageViewerPage(
     sources = listOfNotNull(
         localPath.takeIf { it.isNotBlank() }?.let { ImageSource.LocalFile(it) },
         image?.base64Data?.takeIf { it.isNotBlank() }?.let { ImageSource.Base64(it) }
@@ -64,12 +65,12 @@ internal fun PendingUploadAttachment.toViewerRequest(): ImageViewerRequest = Ima
 )
 
 /**
- * 已发送附件的查看请求。
+ * 已发送附件的查看页。
  *
  * 带上 `containerPath` 兜底：远程模式下 `sendFile` 记的 `localPath` 来自 `createTempFile` +
  * `deleteOnExit`，进程重启或缓存被清掉后文件就没了，这时得能退回容器路径重新拉一次。
  */
-internal fun AgentAttachment.toViewerRequest(): ImageViewerRequest = ImageViewerRequest(
+internal fun AgentAttachment.toViewerPage(): ImageViewerPage = ImageViewerPage(
     sources = listOfNotNull(
         localPath.takeIf { it.isNotBlank() }?.let { ImageSource.LocalFile(it) },
         containerPath.takeIf { it.isNotBlank() }?.let { ImageSource.ContainerPath(it) }
@@ -83,7 +84,10 @@ internal fun AgentAttachment.toViewerRequest(): ImageViewerRequest = ImageViewer
  * 库把 alt 直接交给 Image 当 contentDescription，不经过 transformer，所以这里拿不到它，
  * 退而取路径末段的文件名当标题。
  */
-internal fun markdownViewerRequest(link: String): ImageViewerRequest = ImageViewerRequest(
-    sources = listOf(ImageSource.ContainerPath(link)),
-    title = link.trimEnd('/').substringAfterLast('/')
-)
+internal fun markdownViewerRequest(link: String): ImageViewerRequest =
+    ImageViewerRequest.single(
+        ImageViewerPage(
+            sources = listOf(ImageSource.ContainerPath(link)),
+            title = link.trimEnd('/').substringAfterLast('/')
+        )
+    )

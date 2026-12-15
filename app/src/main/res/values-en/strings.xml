@@ -639,6 +639,11 @@
     <string name="chat_open_apk_permission">Installing apps requires permission. Allow installs from this source in the settings that just opened</string>
     <string name="chat_attachment_preview">Preview %1$s</string>
     <string name="chat_attachment_open">Open %1$s</string>
+    <string name="chat_attachment_save">Save</string>
+    <string name="chat_attachment_share">Share</string>
+    <string name="chat_attachment_saved">Saved to gallery</string>
+    <string name="chat_attachment_save_failed">Failed to save</string>
+    <string name="chat_attachment_missing">Image file no longer exists</string>
     <string name="chat_no_model_selected">No model selected</string>
     <string name="chat_open_git">Open Git</string>
     <string name="chat_open_terminal">Open terminal</string>

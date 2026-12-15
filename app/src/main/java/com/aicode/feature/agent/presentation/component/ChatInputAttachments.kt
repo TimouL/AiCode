@@ -64,6 +64,7 @@ import androidx.compose.ui.zIndex
 import com.aicode.R
 import com.aicode.core.theme.Radius
 import com.aicode.core.theme.Spacing
+import com.aicode.core.ui.ImageViewerRequest
 import com.aicode.core.ui.LocalImageViewer
 import com.aicode.core.ui.THUMBNAIL_MAX_EDGE
 import com.aicode.core.ui.decodeSampledBitmap
@@ -281,6 +282,11 @@ internal fun PendingAttachmentPreviewList(
 ) {
     if (attachments.isEmpty()) return
 
+    // 待发送的图片合并成一个查看请求，点任意一张都可左右滑浏览其余待发图片
+    val viewerPages = remember(attachments) {
+        attachments.map { attachment -> if (attachment.image != null) attachment.toViewerPage() else null }
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -291,6 +297,17 @@ internal fun PendingAttachmentPreviewList(
         attachments.forEachIndexed { index, attachment ->
             PendingAttachmentPreviewItem(
                 attachment = attachment,
+                viewerRequest = viewerPages[index]?.let { page ->
+                    val pages = viewerPages.filterNotNull()
+                    if (pages.size == 1) {
+                        ImageViewerRequest.single(page)
+                    } else {
+                        ImageViewerRequest(
+                            pages = pages,
+                            initialIndex = viewerPages.subList(0, index).count { it != null }
+                        )
+                    }
+                },
                 onRemove = { onRemoveAttachment(index) }
             )
         }
@@ -300,6 +317,7 @@ internal fun PendingAttachmentPreviewList(
 @Composable
 private fun PendingAttachmentPreviewItem(
     attachment: PendingUploadAttachment,
+    viewerRequest: ImageViewerRequest?,
     onRemove: () -> Unit
 ) {
     Surface(
@@ -317,7 +335,7 @@ private fun PendingAttachmentPreviewItem(
                     modifier = Modifier
                         .fillMaxSize()
                         .clickable(onClickLabel = previewLabel) {
-                            viewer.show(attachment.toViewerRequest())
+                            viewerRequest?.let(viewer::show)
                         }
                 )
             } else {

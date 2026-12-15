@@ -5,8 +5,11 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image as ComposeImage
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,6 +17,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -25,6 +30,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -41,7 +47,9 @@ import androidx.compose.ui.geometry.lerp
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalView
@@ -79,18 +87,38 @@ sealed interface ImageSource {
 }
 
 /**
- * 一次查看请求。
+ * 查看器里的一页（一张图）。
  *
  * [sources] 按顺序尝试，前一个拿不到就退到下一个 —— 远程 SSH 模式下已发送附件记的
  * `localPath` 是 `createTempFile` + `deleteOnExit` 的临时文件，进程重启或缓存被清掉后就没了，
  * 必须能退回容器路径重新拉一次。
  */
 @Immutable
-data class ImageViewerRequest(
+data class ImageViewerPage(
     val sources: List<ImageSource>,
     /** 无障碍描述与失败提示用，通常是文件名；留空则回退到「图片预览」。 */
     val title: String = ""
-)
+) {
+    companion object {
+        fun of(source: ImageSource, title: String = "") = ImageViewerPage(listOf(source), title)
+    }
+}
+
+/**
+ * 一次查看请求，可以是一张也可以是一组图：
+ *
+ * + 多张时按 [pages] 顺序横向翻页，[initialIndex] 指定点开哪一张；
+ * + 单张用 [single] 构造，调用点不必关心翻页。
+ */
+@Immutable
+data class ImageViewerRequest(
+    val pages: List<ImageViewerPage>,
+    val initialIndex: Int = 0
+) {
+    companion object {
+        fun single(page: ImageViewerPage) = ImageViewerRequest(listOf(page))
+    }
+}
 
 /** 打开全屏查看器的句柄：调用方只管 show，不关心加载与手势。 */
 @Stable
@@ -146,11 +174,25 @@ fun ImageViewerHost(
     load: suspend (ImageSource) -> ImageBitmap?
 ) {
     val request = state.request ?: return
-    val loadState by produceState<ViewerLoad>(ViewerLoad.Loading, request, load) {
-        value = request.sources.firstNotNullOfOrNull { load(it) }
-            ?.let { ViewerLoad.Ready(it) }
-            ?: ViewerLoad.Failed
+    // 每次新的 show 都重建分页状态：上一次看到第几页不应带到下次打开
+    key(request) {
+        ViewerDialog(request = request, state = state, load = load)
     }
+}
+
+@Composable
+private fun ViewerDialog(
+    request: ImageViewerRequest,
+    state: ImageViewerState,
+    load: suspend (ImageSource) -> ImageBitmap?
+) {
+    val pages = request.pages
+    if (pages.isEmpty()) return
+    val pagerState = rememberPagerState(
+        initialPage = request.initialIndex.coerceIn(0, pages.lastIndex)
+    ) { pages.size }
+    // 当前页放大后禁用翻页：否则放大拖动会在页边把图拖走，且拖拽与翻页抢同一个手势
+    var zoomed by remember(pagerState.currentPage) { mutableStateOf(false) }
 
     Dialog(
         onDismissRequest = state::dismiss,
@@ -178,24 +220,31 @@ fun ImageViewerHost(
                 // 媒体查看器背板刻意不随主题走：浅色模式下也该是近黑，做成语义色反而是错的
                 .background(Color.Black.copy(alpha = BACKDROP_ALPHA))
         ) {
-            when (val loaded = loadState) {
-                ViewerLoad.Loading -> CircularProgressIndicator(
-                    color = Color.White,
-                    modifier = Modifier.align(Alignment.Center)
-                )
-
-                ViewerLoad.Failed -> LoadFailedPlaceholder(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .clickable(onClick = state::dismiss)
-                        .padding(Spacing.lg)
-                )
-
-                is ViewerLoad.Ready -> ZoomableImage(
-                    bitmap = loaded.bitmap,
-                    contentDescription = request.title.ifBlank { stringResource(R.string.common_image_preview) },
+            HorizontalPager(
+                state = pagerState,
+                userScrollEnabled = !zoomed,
+                modifier = Modifier.fillMaxSize()
+            ) { index ->
+                ViewerPage(
+                    page = pages[index],
+                    load = load,
                     onTap = state::dismiss,
-                    modifier = Modifier.fillMaxSize()
+                    onZoomChanged = { isZoomed ->
+                        if (pagerState.currentPage == index) zoomed = isZoomed
+                    }
+                )
+            }
+
+            if (pages.size > 1) {
+                Text(
+                    text = "${pagerState.currentPage + 1} / ${pages.size}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White.copy(alpha = 0.8f),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        // decorFitsSystemWindows = false 之后要自己让开系统栏
+                        .systemBarsPadding()
+                        .padding(Spacing.md)
                 )
             }
 
@@ -213,6 +262,48 @@ fun ImageViewerHost(
                     tint = Color.White
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun ViewerPage(
+    page: ImageViewerPage,
+    load: suspend (ImageSource) -> ImageBitmap?,
+    onTap: () -> Unit,
+    onZoomChanged: (Boolean) -> Unit
+) {
+    val loadState by produceState<ViewerLoad>(ViewerLoad.Loading, page, load) {
+        value = page.sources.firstNotNullOfOrNull { load(it) }
+            ?.let { ViewerLoad.Ready(it) }
+            ?: ViewerLoad.Failed
+    }
+    // 未加载出图片时不可能处于放大态，必须把翻页放开；否则上一页放大后停在加载中的新页会没法翻回去
+    LaunchedEffect(loadState) {
+        if (loadState !is ViewerLoad.Ready) onZoomChanged(false)
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        when (val loaded = loadState) {
+            ViewerLoad.Loading -> CircularProgressIndicator(
+                color = Color.White,
+                modifier = Modifier.align(Alignment.Center)
+            )
+
+            ViewerLoad.Failed -> LoadFailedPlaceholder(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .clickable(onClick = onTap)
+                    .padding(Spacing.lg)
+            )
+
+            is ViewerLoad.Ready -> ZoomableImage(
+                bitmap = loaded.bitmap,
+                contentDescription = page.title.ifBlank { stringResource(R.string.common_image_preview) },
+                onTap = onTap,
+                onZoomChanged = onZoomChanged,
+                modifier = Modifier.fillMaxSize()
+            )
         }
     }
 }
@@ -312,14 +403,19 @@ fun zoomAround(
  * 缩放与位移全走 [graphicsLayer]，不触发重新布局；边界由 [clampPan] 按 Fit 后的实际绘制尺寸
  * 夹取，所以松手不会漂移、也拖不进黑边。
  *
+ * 手势只在「双指或已放大」时消费：原始尺寸下的单指拖动必须留给外层翻页（[HorizontalPager]），
+ * 否则子元素一消费，查看器就永远翻不了页。
+ *
  * @param onTap 单击回调。仅在未放大时触发 —— 放大看细节时误触一下就关掉太容易了。
+ * @param onZoomChanged 放大/恢复原尺寸时回调，外层据此暂停/恢复翻页。
  */
 @Composable
 fun ZoomableImage(
     bitmap: ImageBitmap,
     contentDescription: String?,
     onTap: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onZoomChanged: ((Boolean) -> Unit)? = null
 ) {
     var container by remember { mutableStateOf(IntSize.Zero) }
     var scale by remember { mutableFloatStateOf(MIN_SCALE) }
@@ -340,6 +436,16 @@ fun ZoomableImage(
     // 刻意不把 scale 放进 key：那会让每次缩放都走一次重组，白费 graphicsLayer 的好处。
     LaunchedEffect(content, container) {
         offset = clampPan(offset, content, container, scale)
+    }
+
+    // 只派发「是否已离开原始尺寸」的翻转，缩放过程中连续变化不打扰外层
+    var wasZoomed by remember { mutableStateOf(false) }
+    LaunchedEffect(scale) {
+        val zoomed = scale > MIN_SCALE + SCALE_EPS
+        if (zoomed != wasZoomed) {
+            wasZoomed = zoomed
+            onZoomChanged?.invoke(zoomed)
+        }
     }
 
     Box(
@@ -385,13 +491,31 @@ fun ZoomableImage(
                 )
             }
             .pointerInput(imageSize, container) {
-                detectTransformGestures { centroid, pan, zoom, _ ->
-                    zoomAnim?.cancel()
-                    val from = scale
-                    val to = (from * zoom).coerceIn(MIN_SCALE, maxScale)
-                    val moved = zoomAround(centroid, center, from, to, offset, pan)
-                    scale = to
-                    offset = clampPan(moved, content, container, to)
+                // 单指且未放大时不消费事件：外层分页器要靠这些事件翻页。只有双指或已放大才接管，
+                // 否则原来的 detectTransformGestures 无差别 consume，查看器里永远翻不了页。
+                awaitEachGesture {
+                    var zooming = false
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val changes = event.changes
+                        if (changes.isEmpty() || changes.all { it.changedToUpIgnoreConsumed() }) {
+                            return@awaitEachGesture
+                        }
+                        if (changes.size > 1 || scale > MIN_SCALE + SCALE_EPS) {
+                            zooming = true
+                        }
+                        if (!zooming) continue
+                        val centroid = event.calculateCentroid(useCurrent = false)
+                        if (centroid != Offset.Unspecified) {
+                            zoomAnim?.cancel()
+                            val from = scale
+                            val to = (from * event.calculateZoom()).coerceIn(MIN_SCALE, maxScale)
+                            val moved = zoomAround(centroid, center, from, to, offset, event.calculatePan())
+                            scale = to
+                            offset = clampPan(moved, content, container, to)
+                        }
+                        changes.forEach { if (it.positionChanged()) it.consume() }
+                    }
                 }
             }
     ) {
