@@ -137,6 +137,13 @@
     <string name="settings_goal_max_tokens_desc">Cap on input+output tokens consumed by the autonomous loop</string>
     <string name="settings_tokens_value">%1$d</string>
     <string name="settings_goal_max_tokens_input_hint">Integer not less than 1000</string>
+    <string name="settings_general_sound">Sounds</string>
+    <string name="settings_sound_on_notify">Approval alert sound</string>
+    <string name="settings_sound_on_notify_desc">Play a chime when an approval, question, or plan prompt appears</string>
+    <string name="settings_sound_notify_path">Alert sound path</string>
+    <string name="settings_sound_notify_default">Built-in default chime</string>
+    <string name="settings_sound_notify_path_title">Approval alert sound path</string>
+    <string name="settings_sound_notify_path_hint">Leave blank for the built-in chime, or enter an audio file path (e.g. /sdcard/Download/notify.mp3)</string>
     <string name="settings_vision_model">Vision Model</string>
     <string name="settings_compaction_model">Compaction Model</string>
     <string name="settings_title_model">Title Model</string>

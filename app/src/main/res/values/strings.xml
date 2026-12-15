@@ -137,6 +137,13 @@
     <string name="settings_goal_max_tokens_desc">自主循环累计消耗的输入+输出 token 上限</string>
     <string name="settings_tokens_value">%1$d</string>
     <string name="settings_goal_max_tokens_input_hint">填不小于 1000 的整数</string>
+    <string name="settings_general_sound">提示音</string>
+    <string name="settings_sound_on_notify">审批弹窗提醒音</string>
+    <string name="settings_sound_on_notify_desc">出现授权、提问或计划确认弹窗时播放提示音</string>
+    <string name="settings_sound_notify_path">提醒音频路径</string>
+    <string name="settings_sound_notify_default">内置默认提醒音</string>
+    <string name="settings_sound_notify_path_title">审批提醒音路径</string>
+    <string name="settings_sound_notify_path_hint">留空使用内置提醒音，可填音频文件绝对路径（如 /sdcard/Download/notify.mp3）</string>
     <string name="settings_vision_model">识图模型</string>
     <string name="settings_compaction_model">压缩模型</string>
     <string name="settings_title_model">标题总结模型</string>

@@ -280,6 +280,8 @@ fun SettingsScreen(
     val goalMaxTurns by viewModel.goalMaxTurns.collectAsStateWithLifecycle()
     val goalMaxTokens by viewModel.goalMaxTokens.collectAsStateWithLifecycle()
     val deleteExternalWorkspaceSessions by viewModel.deleteExternalWorkspaceSessions.collectAsStateWithLifecycle()
+    val soundOnNotify by viewModel.soundOnNotify.collectAsStateWithLifecycle()
+    val soundNotifyPath by viewModel.soundNotifyPath.collectAsStateWithLifecycle()
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
     val themePresetId by viewModel.themePresetId.collectAsStateWithLifecycle()
     val appearance by viewModel.appearance.collectAsStateWithLifecycle()
@@ -1433,7 +1435,11 @@ fun SettingsScreen(
                     goalMaxTokens = goalMaxTokens,
                     onSetGoalMaxTokens = { viewModel.setGoalMaxTokens(it) },
                     deleteExternalWorkspaceSessions = deleteExternalWorkspaceSessions,
-                    onToggleDeleteExternalWorkspaceSessions = { viewModel.setDeleteExternalWorkspaceSessions(it) }
+                    onToggleDeleteExternalWorkspaceSessions = { viewModel.setDeleteExternalWorkspaceSessions(it) },
+                    soundOnNotify = soundOnNotify,
+                    onToggleSoundOnNotify = { viewModel.setSoundOnNotify(it) },
+                    soundNotifyPath = soundNotifyPath,
+                    onSetSoundNotifyPath = { viewModel.setSoundNotifyPath(it) }
                 )
                 SettingsSection.Providers -> ProvidersSection(
                     providers = providers,

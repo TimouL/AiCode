@@ -638,6 +638,12 @@ class SettingsViewModel @Inject constructor(
     private val _deleteExternalWorkspaceSessions = MutableStateFlow(false)
     val deleteExternalWorkspaceSessions: StateFlow<Boolean> = _deleteExternalWorkspaceSessions.asStateFlow()
 
+    private val _soundOnNotify = MutableStateFlow(true)
+    val soundOnNotify: StateFlow<Boolean> = _soundOnNotify.asStateFlow()
+
+    private val _soundNotifyPath = MutableStateFlow("")
+    val soundNotifyPath: StateFlow<String> = _soundNotifyPath.asStateFlow()
+
     private val _themeMode = MutableStateFlow(AppThemeMode.AUTO)
     val themeMode: StateFlow<AppThemeMode> = _themeMode.asStateFlow()
 
@@ -1118,6 +1124,18 @@ class SettingsViewModel @Inject constructor(
             launch {
                 generalSettingsRepository.deleteExternalWorkspaceSessionsFlow.collectLatest {
                     _deleteExternalWorkspaceSessions.value = it
+                }
+            }
+
+            launch {
+                generalSettingsRepository.soundOnNotifyFlow.collectLatest {
+                    _soundOnNotify.value = it
+                }
+            }
+
+            launch {
+                generalSettingsRepository.soundNotifyPathFlow.collectLatest {
+                    _soundNotifyPath.value = it
                 }
             }
 
@@ -2262,6 +2280,20 @@ class SettingsViewModel @Inject constructor(
     fun setDeleteExternalWorkspaceSessions(enabled: Boolean) {
         viewModelScope.launch {
             generalSettingsRepository.setDeleteExternalWorkspaceSessions(enabled)
+        }
+    }
+
+    /** 审批/提问/计划弹窗出现时是否播放提醒音。 */
+    fun setSoundOnNotify(enabled: Boolean) {
+        viewModelScope.launch {
+            generalSettingsRepository.setSoundOnNotify(enabled)
+        }
+    }
+
+    /** 自定义审批提醒音文件路径（留空则使用内置音频）。 */
+    fun setSoundNotifyPath(path: String) {
+        viewModelScope.launch {
+            generalSettingsRepository.setSoundNotifyPath(path)
         }
     }
 

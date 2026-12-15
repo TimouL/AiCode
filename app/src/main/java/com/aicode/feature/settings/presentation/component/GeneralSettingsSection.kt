@@ -75,7 +75,11 @@ internal fun GeneralSettingsSection(
     goalMaxTokens: Int,
     onSetGoalMaxTokens: (Int) -> Unit,
     deleteExternalWorkspaceSessions: Boolean,
-    onToggleDeleteExternalWorkspaceSessions: (Boolean) -> Unit
+    onToggleDeleteExternalWorkspaceSessions: (Boolean) -> Unit,
+    soundOnNotify: Boolean,
+    onToggleSoundOnNotify: (Boolean) -> Unit,
+    soundNotifyPath: String,
+    onSetSoundNotifyPath: (String) -> Unit
 ) {
     var showStartupSessionSheet by remember { mutableStateOf(false) }
     var editingFirstByteTimeout by remember { mutableStateOf(false) }
@@ -87,6 +91,7 @@ internal fun GeneralSettingsSection(
     var editingSendFileMaxSize by remember { mutableStateOf(false) }
     var editingGoalMaxTurns by remember { mutableStateOf(false) }
     var editingGoalMaxTokens by remember { mutableStateOf(false) }
+    var editingNotifySoundPath by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -306,6 +311,28 @@ internal fun GeneralSettingsSection(
                 }
             )
         }
+
+        SettingsGroupHeader(text = stringResource(R.string.settings_general_sound))
+        SettingsGroup {
+            SettingsRow(
+                icon = null,
+                title = stringResource(R.string.settings_sound_on_notify),
+                subtitle = stringResource(R.string.settings_sound_on_notify_desc),
+                onClick = { onToggleSoundOnNotify(!soundOnNotify) },
+                trailing = {
+                    AppSwitch(checked = soundOnNotify, onCheckedChange = onToggleSoundOnNotify)
+                }
+            )
+            if (soundOnNotify) {
+                SettingsDivider()
+                SettingsRow(
+                    icon = null,
+                    title = stringResource(R.string.settings_sound_notify_path),
+                    subtitle = soundNotifyPath.ifBlank { stringResource(R.string.settings_sound_notify_default) },
+                    onClick = { editingNotifySoundPath = true }
+                )
+            }
+        }
     }
 
     if (showStartupSessionSheet) {
@@ -444,6 +471,53 @@ internal fun GeneralSettingsSection(
             onDismiss = { editingGoalMaxTokens = false }
         )
     }
+
+    if (editingNotifySoundPath) {
+        SoundPathInputDialog(
+            title = stringResource(R.string.settings_sound_notify_path_title),
+            initialValue = soundNotifyPath,
+            hint = stringResource(R.string.settings_sound_notify_path_hint),
+            onConfirm = {
+                onSetSoundNotifyPath(it)
+                editingNotifySoundPath = false
+            },
+            onDismiss = { editingNotifySoundPath = false }
+        )
+    }
+}
+
+@Composable
+private fun SoundPathInputDialog(
+    title: String,
+    initialValue: String,
+    hint: String,
+    onConfirm: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var text by remember { mutableStateOf(initialValue) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surface,
+        title = { Text(title) },
+        text = {
+            AppTextField(
+                value = text,
+                onValueChange = { text = it },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
+                supportingText = { Text(hint) }
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(text.trim()) }) {
+                Text(stringResource(R.string.common_save))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.common_cancel))
+            }
+        }
+    )
 }
 
 /** 超时值的行尾展示：0（或负数）视为不限制。 */

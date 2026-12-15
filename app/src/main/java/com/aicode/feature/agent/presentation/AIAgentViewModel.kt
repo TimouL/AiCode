@@ -1949,6 +1949,29 @@ class AIAgentViewModel @Inject constructor(
             }
         }
 
+        // 审批/提问/计划弹窗从「无」到「有」的边沿：播放提醒音（可在偏好设置关闭或自定义音频路径）。
+        viewModelScope.launch {
+            var hadPending = false
+            combine(
+                toolPermissionManager.pendingRequest,
+                askUserQuestionManager.pendingQuestion,
+                planApprovalManager.pendingApproval,
+                externalSessionQuestionService.pendingQuestions
+            ) { permission, question, plan, externalQuestions ->
+                permission != null || question != null || plan != null || externalQuestions.isNotEmpty()
+            }.collect { hasPending ->
+                if (hasPending && !hadPending) {
+                    try {
+                        if (generalSettingsRepository.soundOnNotifyFlow.first()) {
+                            val path = generalSettingsRepository.soundNotifyPathFlow.first()
+                            com.aicode.core.util.SoundPlayer.play(context, path)
+                        }
+                    } catch (_: Exception) {}
+                }
+                hadPending = hasPending
+            }
+        }
+
         // 恢复文件树添加的本机文件夹映射（宿主路径 → 显示路径的反向还原用）
         _localFolders.value.forEach { WorkspacePathMapper.registerLocalFolder(it.hostPath) }
 

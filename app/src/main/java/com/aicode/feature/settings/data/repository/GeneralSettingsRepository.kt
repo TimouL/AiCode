@@ -69,6 +69,8 @@ class GeneralSettingsRepository @Inject constructor(
         val GOAL_MAX_TURNS_KEY = intPreferencesKey("goal_max_turns")
         val GOAL_MAX_TOKENS_KEY = intPreferencesKey("goal_max_tokens")
         val DELETE_EXTERNAL_WORKSPACE_SESSIONS_KEY = booleanPreferencesKey("delete_external_workspace_sessions")
+        val SOUND_ON_NOTIFY_KEY = booleanPreferencesKey("sound_on_notify")
+        val SOUND_NOTIFY_PATH_KEY = stringPreferencesKey("sound_notify_path")
         /** 「提示词」页使用说明公告已展示内容的哈希；无值或与当前内容哈希不一致时重新弹出。 */
         val PROMPTS_ANNOUNCEMENT_SHOWN_HASH_KEY = stringPreferencesKey("prompts_announcement_shown_hash")
 
@@ -294,6 +296,22 @@ class GeneralSettingsRepository @Inject constructor(
 
     suspend fun setDeleteExternalWorkspaceSessions(enabled: Boolean) {
         context.generalDataStore.edit { it[DELETE_EXTERNAL_WORKSPACE_SESSIONS_KEY] = enabled }
+    }
+
+    /** 弹出需要确认的审批/提问/计划弹窗时播放提醒音；默认开启。 */
+    val soundOnNotifyFlow: Flow<Boolean> =
+        context.generalDataStore.data.map { it[SOUND_ON_NOTIFY_KEY] ?: true }
+
+    suspend fun setSoundOnNotify(enabled: Boolean) {
+        context.generalDataStore.edit { it[SOUND_ON_NOTIFY_KEY] = enabled }
+    }
+
+    /** 审批提醒音自定义音频路径；留空时播放内置提醒音。 */
+    val soundNotifyPathFlow: Flow<String> =
+        context.generalDataStore.data.map { it[SOUND_NOTIFY_PATH_KEY] ?: "" }
+
+    suspend fun setSoundNotifyPath(path: String) {
+        context.generalDataStore.edit { it[SOUND_NOTIFY_PATH_KEY] = path.trim() }
     }
 
     /** 移除外部工作区前读取一次该偏好。 */
