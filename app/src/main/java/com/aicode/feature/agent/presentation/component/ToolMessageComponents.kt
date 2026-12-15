@@ -177,6 +177,10 @@ internal fun ToolMessageBody(
                     subAgent = if (message.toolName == "task" && !message.isError) {
                         parseSubAgentDispatch(message.toolArgs, message.content)
                     } else null,
+                    // 作答后常显问答卡：从工具结果文本还原问题与选择，解析失败回退普通工具行。
+                    askUser = if (message.toolName == "askUserQuestion" && !running && !message.isError) {
+                        parseAskUserAnswer(message.content)
+                    } else null,
                     notifications = if (!running) parseToolNotifications(message.content) else emptyList(),
                     hasResult = !running && hasToolResult(message.content)
                 )
@@ -430,6 +434,11 @@ internal fun ToolMessageBody(
             Spacer(Modifier.height(Spacing.xs))
             SubAgentDispatchCard(dispatch = dispatch)
         }
+        // 问答卡常显，不跟着工具行展开：问了什么、用户选了什么属于主线信息。
+        metadata?.askUser?.let { answer ->
+            Spacer(Modifier.height(Spacing.xs))
+            AskUserAnswerCard(answer = answer)
+        }
         if (notifications.isNotEmpty()) {
             Spacer(Modifier.height(Spacing.sm))
             notifications.forEach { ToolNotificationRow(it) }
@@ -450,6 +459,7 @@ private data class ToolMessageMetadata(
     val todo: ParsedTodoResult?,
     val webSearch: ParsedWebSearchResult?,
     val subAgent: ParsedSubAgentDispatch?,
+    val askUser: ParsedAskUserAnswer?,
     val notifications: List<ToolNotificationInfo>,
     val hasResult: Boolean
 )

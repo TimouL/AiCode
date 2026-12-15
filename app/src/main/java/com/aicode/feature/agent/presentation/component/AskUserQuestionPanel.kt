@@ -1,11 +1,6 @@
 package com.aicode.feature.agent.presentation.component
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -107,7 +102,9 @@ fun AskUserQuestionPanel(
         border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
         Column(
-            modifier = Modifier.padding(Spacing.md)
+            modifier = Modifier
+                .padding(Spacing.md)
+                .animateContentSize()
         ) {
             // 面板标题：点击折叠/展开
             Row(
@@ -147,13 +144,12 @@ fun AskUserQuestionPanel(
                 )
             }
 
-            AnimatedVisibility(
-                visible = effectiveExpanded,
-                enter = fadeIn(tween(180)) + expandVertically(tween(220)),
-                exit = fadeOut(tween(140)) + shrinkVertically(tween(180))
-            ) {
+            // 按钮固定在面板底部、不参与滚动：键盘弹起时底栏留给面板的高度会被压缩，
+            // 按钮若留在滚动内容末尾会滚出可视区，与输入框按钮位置重叠导致误触。
+            if (effectiveExpanded) {
                 Column(
                     modifier = Modifier
+                        .weight(1f, fill = false)
                         .heightIn(max = 480.dp)
                         .verticalScroll(rememberScrollState())
                 ) {
@@ -172,34 +168,34 @@ fun AskUserQuestionPanel(
                             onCustomTextChanged = { customTexts[idx] = it }
                         )
                     }
+                }
 
-                    Spacer(Modifier.height(Spacing.md))
+                Spacer(Modifier.height(Spacing.md))
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-                        AgentActionButton(
-                            text = stringResource(R.string.ask_supplement),
-                            onClick = onSkip,
-                            modifier = Modifier.weight(1f),
-                            tone = AgentActionTone.Neutral
-                        )
-                        AgentActionButton(
-                            text = stringResource(R.string.ask_confirm),
-                            onClick = {
-                                val answers = question.questions.mapIndexed { i, q ->
-                                    val sel = selectedMap[i] ?: emptyList<String>()
-                                    val custom = customTexts[i]?.takeIf { it.isNotBlank() && OTHER_SENTINEL in sel }
-                                    SingleAnswer(
-                                        question = q.question,
-                                        selected = sel.filter { it != OTHER_SENTINEL },
-                                        customText = custom
-                                    )
-                                }
-                                onConfirm(UserQuestionAnswer(answers))
-                            },
-                            modifier = Modifier.weight(1f),
-                            tone = AgentActionTone.Success
-                        )
-                    }
+                Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                    AgentActionButton(
+                        text = stringResource(R.string.ask_supplement),
+                        onClick = onSkip,
+                        modifier = Modifier.weight(1f),
+                        tone = AgentActionTone.Neutral
+                    )
+                    AgentActionButton(
+                        text = stringResource(R.string.ask_confirm),
+                        onClick = {
+                            val answers = question.questions.mapIndexed { i, q ->
+                                val sel = selectedMap[i] ?: emptyList<String>()
+                                val custom = customTexts[i]?.takeIf { it.isNotBlank() && OTHER_SENTINEL in sel }
+                                SingleAnswer(
+                                    question = q.question,
+                                    selected = sel.filter { it != OTHER_SENTINEL },
+                                    customText = custom
+                                )
+                            }
+                            onConfirm(UserQuestionAnswer(answers))
+                        },
+                        modifier = Modifier.weight(1f),
+                        tone = AgentActionTone.Success
+                    )
                 }
             }
         }

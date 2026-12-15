@@ -1171,6 +1171,9 @@
     <string name="chat_tool_running">Tool running</string>
     <string name="chat_tool_succeeded">Tool succeeded</string>
     <string name="chat_tool_failed">Tool failed</string>
+    <string name="chat_question_skipped">Skipped; waiting for your follow-up</string>
+    <string name="chat_question_no_answer">Not selected</string>
+    <string name="chat_question_other_answer">Other: %1$s</string>
     <string name="chat_tool_calls_count">%1$d tool calls</string>
     <string name="chat_turn_running">Running</string>
     <string name="chat_turn_completed">Completed in %1$s</string>
