@@ -81,14 +81,29 @@ class GitRepository @Inject constructor(
     suspend fun discoverRepos(): List<String> {
         val root = workspaceRepository.currentPath()
         val candidates = mutableListOf(root)
+        // 容器内只绑定了工作区根（cwd 固定 /root/workspace），子目录只能按相对路径探测，
+        // 宿主绝对路径在容器里不存在；回显仍用宿主路径，供上层与 UI 比对。
+        val probePaths = mutableMapOf(root to ".")
         if (!executionModeHolder.capabilities().isRemoteEnvironment) {
             runCatching {
-                java.io.File(root).listFiles { f -> f.isDirectory }
+                // 隐藏目录（.git/.gradle/.github 等）不可能是一级仓库，扫进来只会白起进程。
+                java.io.File(root).listFiles { f -> f.isDirectory && !f.name.startsWith(".") }
                     ?.sortedBy { it.name }
-                    ?.forEach { candidates.add(it.absolutePath) }
+                    ?.forEach {
+                        candidates.add(it.absolutePath)
+                        probePaths[it.absolutePath] = "./${it.name}"
+                    }
             }
         }
-        return candidates.filter { isGitRepo(it) }
+        if (candidates.size == 1) return candidates.filter { isGitRepo(it) }
+        // 一条 shell 批量判断，避免为每个子目录各起一个 PRoot 进程。
+        val script = candidates.joinToString("\n") { dir ->
+            val probe = probePaths[dir] ?: "."
+            "if git -C ${shellQuote(probe)} rev-parse --is-inside-work-tree >/dev/null 2>&1; then printf '%s\\n' ${shellQuote(dir)}; fi"
+        }
+        val output = runCatching { engine.runCommandSyncUnbounded(script, root).output }.getOrDefault("")
+        val found = output.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toHashSet()
+        return candidates.filter { it in found }
     }
 
     /** 指定路径是否处于 git 工作树内（用于仓库发现与手动指定校验）。 */
@@ -184,7 +199,14 @@ class GitRepository @Inject constructor(
 
     /** `git status` 聚合视图。 */
     suspend fun status(): GitStatus {
-        val raw = git("status", "--porcelain=v1", "-b")
+        // status 与 MERGE_HEAD 合并成一条 shell，首屏少一次 PRoot 往返；
+        // \u001e 作分隔标记，porcelain 输出不会出现该控制字符。
+        val command = "git -c core.quotepath=false status --porcelain=v1 -b" +
+            "; printf '\\036'" +
+            "; if git -c core.quotepath=false rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then printf '1'; fi"
+        val output = engine.runCommandSyncUnbounded(command, repoCwd()).output
+        val raw = output.substringBefore('\u001e')
+        val mergeInProgress = output.substringAfter('\u001e', "").trim() == "1"
         val lines = raw.split('\n').map { it.removeSuffix("\r") }
 
         var branch = "(unknown)"
@@ -244,7 +266,7 @@ class GitRepository @Inject constructor(
                 unstaged.add(GitFileChange(path, y.toString(), staged = false))
             }
         }
-        val isMerging = hasMergeHead() || conflicted.isNotEmpty()
+        val isMerging = mergeInProgress || conflicted.isNotEmpty()
         return GitStatus(branch, ahead, behind, staged, unstaged, untracked, conflicted, isMerging, upstream, isDetached)
     }
 
@@ -391,6 +413,34 @@ class GitRepository @Inject constructor(
         // for-each-ref 默认按 refname 排序（本地分支、远程分支、标签各自有序），标签再倒序与原行为对齐。
         tags.reverse()
         AllRefs(branches, tags, refsByCommit)
+    }
+
+    /**
+     * 只拉取远端新出现、本地还没有的标签，返回成功拉取的数量。
+     *
+     * 不直接 `git fetch --tags`：同名标签指向不同提交时会拒掉整批拉取，且通配强制 refspec 会覆盖已有标签。
+     * 先比对 ls-remote 与本地 refs/tags，只拉本地缺失的新增标签，同名的一律跳过。
+     */
+    suspend fun fetchNewTags(): Int = withContext(Dispatchers.Default) {
+        val remote = runCatching { git("ls-remote", "--tags", "origin") }.getOrNull().orEmpty()
+        if (remote.isBlank()) return@withContext 0
+        val local = runCatching { git("for-each-ref", "--format=%(refname:short)", "refs/tags") }
+            .getOrNull().orEmpty()
+            .lineSequence().map { it.removeSuffix("\r").trim() }.filter { it.isNotEmpty() }.toSet()
+        val missing = remote.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .map { it.substringAfter("refs/tags/", "").removeSuffix("^{}") }
+            .filter { it.isNotEmpty() && it !in local }
+            .distinct()
+            .toList()
+        if (missing.isEmpty()) return@withContext 0
+        var fetched = 0
+        missing.chunked(20).forEach { batch ->
+            val refspecs = batch.map { "+refs/tags/$it:refs/tags/$it" }.toTypedArray()
+            if (runCatching { git("fetch", "--no-tags", "origin", *refspecs) }.isSuccess) fetched += batch.size
+        }
+        fetched
     }
 
     /**
@@ -614,12 +664,6 @@ class GitRepository @Inject constructor(
         val branch = ref.substringAfter('/', ref)
         return gitChecked("push", remote, "--delete", branch)
     }
-
-    /** 是否正在处于未完成的合并状态（MERGE_HEAD 存在）。 */
-    private suspend fun hasMergeHead(): Boolean =
-        runCatching { git("rev-parse", "-q", "--verify", "MERGE_HEAD").trim() }
-            .getOrDefault("")
-            .let { it.isNotBlank() && !it.startsWith("fatal") }
 
     /**
      * 切换到指定分支或标签。branch 可以是本地分支名、远程分支名或 tag 名。

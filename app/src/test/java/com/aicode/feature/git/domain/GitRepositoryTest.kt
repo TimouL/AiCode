@@ -51,8 +51,8 @@ class GitRepositoryTest {
     private fun createRepo(output: String, exitCode: Int? = 0): GitRepository {
         val engine = mockk<CommandEngine>()
         coEvery { engine.runCommandSyncUnbounded(any(), any(), any()) } answers {
-            // status() 会额外探测 MERGE_HEAD 判断合并状态，该探测须返回空，否则被误判为合并中
-            if (invocation.args[0].toString().contains("MERGE_HEAD")) CommandResult("", 0)
+            // status() 把 MERGE_HEAD 探测合并进同一条命令：返回 status 输出 + 分隔标记 + “未合并”。
+            if (invocation.args[0].toString().contains("MERGE_HEAD")) CommandResult("$output\u001e", exitCode)
             else CommandResult(output, exitCode)
         }
         val workspace = mockk<WorkspaceRepository>()
@@ -102,6 +102,37 @@ class GitRepositoryTest {
 
         assertEquals(listOf(workPath), repo.discoverRepos())
         assertTrue(repo.listSubdirectories().isEmpty())
+    }
+
+    @Test
+    fun discoverRepos_localMode_probesWithContainerRelativePaths() = runTest {
+        val root = java.nio.file.Files.createTempDirectory("ws").toFile()
+        try {
+            java.io.File(root, "app").mkdirs()
+            java.io.File(root, "docs").mkdirs()
+
+            val engine = mockk<CommandEngine>()
+            val commands = mutableListOf<String>()
+            coEvery { engine.runCommandSyncUnbounded(any(), any(), any()) } answers {
+                val command = invocation.args[0].toString()
+                commands.add(command)
+                if (command.contains("-C ./app")) CommandResult("${root.absolutePath}/app", 0)
+                else CommandResult("", 0)
+            }
+            val workspace = mockk<WorkspaceRepository>()
+            every { workspace.currentPath() } returns root.absolutePath
+            val repo = GitRepository(engine, workspace, ExecutionModeHolder())
+
+            assertEquals(listOf("${root.absolutePath}/app"), repo.discoverRepos())
+            val script = commands.single()
+            val probeArgs = Regex("""git -C (\S+) rev-parse""").findAll(script)
+                .map { it.groupValues[1] }.toList()
+            assertEquals(listOf(".", "./app", "./docs"), probeArgs)
+            assertTrue(script.contains("if git -C . rev-parse"))
+            assertTrue(script.contains("if git -C ./app rev-parse"))
+        } finally {
+            root.deleteRecursively()
+        }
     }
 
     // ── status()：porcelain v1 -b 解析 ───────────────────────────
