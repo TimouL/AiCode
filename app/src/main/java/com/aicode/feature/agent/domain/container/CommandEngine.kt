@@ -2,6 +2,7 @@ package com.aicode.feature.agent.domain.container
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import java.io.File
 
 class ContainerNotInitializedException(
     message: String = "容器未初始化（缺少 rootfs/proot）"
@@ -20,7 +21,13 @@ sealed interface CommandEvent {
  * [outputTruncated] 为 true 表示输出超过了引擎上限被截断（不限幅通道见 [MAX_UNBOUNDED_CHARS]），
  * 调用方不应把这种输出当作完整结果解析。
  */
-data class CommandResult(val output: String, val exitCode: Int?, val outputTruncated: Boolean = false)
+data class CommandResult(
+    val output: String,
+    val exitCode: Int?,
+    val outputTruncated: Boolean = false,
+    /** 输出被头尾限幅时，完整输出在容器内的落盘路径；未截断或后端不支持落盘时为 null。 */
+    val overflowPath: String? = null
+)
 
 /**
  * 命令执行后端抽象：把"在哪执行命令"从硬编码的本地 PRoot 解耦。
@@ -123,6 +130,12 @@ interface CommandEngine {
      * 远程则建立 SSH 连接。仅由终端页（唯一初始化入口）调用，命令执行入口不再自动触发。
      */
     suspend fun ensureInstalled()
+
+    /**
+     * 容器 `~/.aicode` 对应的宿主机目录，用于超大命令输出旁路落盘到 `tool-output/`；
+     * 远程 SSH 或不支持本地落盘的后端返回 null。
+     */
+    fun outputSpoolRootDir(): File? = null
 
     companion object {
         /** 命令默认超时（毫秒）。 */

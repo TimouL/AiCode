@@ -2,6 +2,7 @@ package com.aicode.feature.agent.domain.container
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -65,4 +66,6 @@ class DelegatingCommandEngine @Inject constructor(
     override fun notReadyHint(): String? = delegate().notReadyHint()
 
     override suspend fun ensureInstalled() = delegate().ensureInstalled()
+
+    override fun outputSpoolRootDir(): File? = delegate().outputSpoolRootDir()
 }

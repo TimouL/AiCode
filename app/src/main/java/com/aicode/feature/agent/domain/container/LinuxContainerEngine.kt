@@ -337,6 +337,8 @@ class LinuxContainerEngine @Inject constructor(
      * 同 [runCommandSync]，但一并返回退出码（超时/异常时为 null）。供需要据退出码判成败的调用方
      * 使用——如 git 写操作：git 非零退出码并非进程崩溃，[runCommandSync] 仅返回文本会让上层误报成功。
      */
+    override fun outputSpoolRootDir(): java.io.File = containerInstaller.aicodeDir
+
     override suspend fun runCommandSyncWithExit(
         command: String,
         projectPath: String?,
@@ -345,11 +347,16 @@ class LinuxContainerEngine @Inject constructor(
         // 未就绪时不自动初始化，直接返回引导文案，由用户去终端页完成初始化。
         notReadyHint()?.let { return@withContext CommandResult(it, null) }
         val r = execCaptured(command, projectPath, timeoutMs)
-        CommandResult(r.output, r.exitCode, r.truncated)
+        CommandResult(r.output, r.exitCode, r.truncated, r.overflowPath)
     }
 
     /** 一次容器内执行的内部结果：限幅后的完整输出 + 退出码（超时/异常时为 null）。 */
-    private data class ExecResult(val output: String, val exitCode: Int?, val truncated: Boolean = false)
+    private data class ExecResult(
+        val output: String,
+        val exitCode: Int?,
+        val truncated: Boolean = false,
+        val overflowPath: String? = null
+    )
 
     /**
      * 仅在容器已就绪（rootfs 已安装）时执行命令；不会触发 rootfs 解压。
@@ -364,7 +371,7 @@ class LinuxContainerEngine @Inject constructor(
     ): CommandResult? {
         if (!containerInstaller.isInstalledFor(currentProfile)) return null
         val result = execCaptured(command, projectPath, timeoutMs)
-        return CommandResult(result.output, result.exitCode, result.truncated)
+        return CommandResult(result.output, result.exitCode, result.truncated, result.overflowPath)
     }
 
     override suspend fun runCommandSyncUnbounded(
@@ -374,7 +381,7 @@ class LinuxContainerEngine @Inject constructor(
     ): CommandResult = withContext(Dispatchers.IO) {
         notReadyHint()?.let { return@withContext CommandResult(it, null) }
         val r = execCaptured(command, projectPath, timeoutMs, unbounded = true)
-        CommandResult(r.output, r.exitCode, r.truncated)
+        CommandResult(r.output, r.exitCode, r.truncated, r.overflowPath)
     }
 
     /**
@@ -391,6 +398,8 @@ class LinuxContainerEngine @Inject constructor(
         timeoutMs: Long,
         unbounded: Boolean = false
     ): ExecResult = withContext(Dispatchers.IO) {
+        // 被头尾限幅省略的中段仍逐行旁路落盘，发生截断时告知模型完整文件路径。
+        val spool = if (unbounded) null else CommandOutputSpool.create(containerInstaller.aicodeDir, "bash")
         try {
             val effectiveTimeout = timeoutMs.coerceIn(1L, MAX_TIMEOUT_MS)
             FileLogger.d(TAG, "执行命令(同步) cwd=$projectPath timeout=${effectiveTimeout}ms: ${sanitizeCommandForLog(command)}")
@@ -413,6 +422,7 @@ class LinuxContainerEngine @Inject constructor(
                             val line = reader.readLine() ?: break
                             output.append(if (line.truncated) "${line.text}\n$LINE_TRUNCATED_NOTE" else line.text)
                             output.append("\n")
+                            spool?.writeLine(line.text)
                         }
                         exitCode = runInterruptible { process.waitFor() }
                     } finally {
@@ -429,14 +439,16 @@ class LinuxContainerEngine @Inject constructor(
                 FileLogger.w(TAG, "命令超时(${effectiveTimeout}ms)已终止: ${sanitizeCommandForLog(command)}")
                 output.append(timeoutNotice(effectiveTimeout))
                 output.append("\n")
-                ExecResult(output.build(), null, output.truncated)
+                ExecResult(output.build(), null, output.truncated, spool?.finish(output.truncated))
             } else {
                 FileLogger.v(TAG, "命令完成(退出码 $exitCode，输出 ${output.totalChars} 字符): ${sanitizeCommandForLog(command)}")
-                ExecResult(output.build(), exitCode, output.truncated)
+                ExecResult(output.build(), exitCode, output.truncated, spool?.finish(output.truncated))
             }
         } catch (e: CancellationException) {
+            spool?.discard()
             throw e
         } catch (e: Exception) {
+            spool?.discard()
             currentCoroutineContext().ensureActive()
             FileLogger.e(TAG, "执行命令异常: ${sanitizeCommandForLog(command)}", e)
             ExecResult("Error: ${e.message}", null)

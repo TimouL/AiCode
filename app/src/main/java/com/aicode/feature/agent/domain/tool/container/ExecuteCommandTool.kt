@@ -3,6 +3,7 @@ package com.aicode.feature.agent.domain.tool.container
 import com.aicode.feature.agent.domain.container.BoundedOutput
 import com.aicode.feature.agent.domain.container.CommandEngine
 import com.aicode.feature.agent.domain.container.CommandEvent
+import com.aicode.feature.agent.domain.container.CommandOutputSpool
 import com.aicode.core.util.FileLogger
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.ParameterType
@@ -105,9 +106,9 @@ class ExecuteCommandTool @Inject constructor(
             val workdir = workspaceRepository.currentPath()
             val timeoutMs = resolveTimeoutMs(args)
             FileLogger.d(TAG, "execute_command (timeout=${timeoutMs}ms): $command")
-            val output = commandEngine.runCommandSync(command, workdir, timeoutMs)
-            FileLogger.v(TAG, "execute_command 完成，输出 ${output.length} 字符")
-            ToolResult.Success(JsonPrimitive(output))
+            val result = commandEngine.runCommandSyncWithExit(command, workdir, timeoutMs)
+            FileLogger.v(TAG, "execute_command 完成，输出 ${result.output.length} 字符")
+            ToolResult.Success(JsonPrimitive(appendOverflowNotice(result.output, result.overflowPath)))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -119,7 +120,7 @@ class ExecuteCommandTool @Inject constructor(
     /**
      * 流式执行：逐行 emit [ToolStreamEvent.Progress]，命令结束 emit [ToolStreamEvent.Completed]，
      * 其最终结果与 [execute] 等价（同样经 [BoundedOutput] 限幅：超大输出仅保留开头+结尾），
-     * 保证喂回模型的内容一致且不会撑爆上下文。
+     * 保证喂回模型的内容一致且不会撑爆上下文。本地容器模式下若发生截断，完整输出同步落盘并附路径。
      */
     override fun executeStream(
         args: Map<String, JsonElement>,
@@ -133,6 +134,9 @@ class ExecuteCommandTool @Inject constructor(
 
         // 限幅累积：喂回模型的最终结果只保留开头+结尾，避免超大输出撑爆上下文。
         val accumulated = BoundedOutput()
+        val spool = commandEngine.outputSpoolRootDir()?.let { dir ->
+            CommandOutputSpool.create(dir, "bash")
+        }
         try {
             val workdir = workspaceRepository.currentPath()
             val timeoutMs = resolveTimeoutMs(args)
@@ -142,14 +146,21 @@ class ExecuteCommandTool @Inject constructor(
                     is CommandEvent.Line -> {
                         accumulated.append(event.text)
                         accumulated.append("\n")
+                        spool?.writeLine(event.text)
                         emit(ToolStreamEvent.Progress(event.text))
                     }
                     is CommandEvent.Exit -> { /* 结束在流完成后统一聚合 */ }
                 }
             }
+            val overflowPath = spool?.finish(accumulated.truncated)
             FileLogger.v(TAG, "execute_command(流式) 完成，输出 ${accumulated.totalChars} 字符")
-            emit(ToolStreamEvent.Completed(ToolResult.Success(JsonPrimitive(accumulated.build()))))
+            emit(
+                ToolStreamEvent.Completed(
+                    ToolResult.Success(JsonPrimitive(appendOverflowNotice(accumulated.build(), overflowPath)))
+                )
+            )
         } catch (e: CancellationException) {
+            spool?.discard()
             throw e
         } catch (e: Exception) {
             // 兜底：底层 flow 异常终止时，已逐行 emit 给用户的 Progress 仍应作为最终结果保留，
@@ -157,11 +168,18 @@ class ExecuteCommandTool @Inject constructor(
             FileLogger.e(TAG, "execute_command(流式) 异常(已保留此前输出 ${accumulated.totalChars} 字符): $command", e)
             val saved = accumulated.build()
             val result = if (saved.isNotEmpty()) {
-                ToolResult.Success(JsonPrimitive(saved))
+                val overflowPath = spool?.finish(accumulated.truncated)
+                ToolResult.Success(JsonPrimitive(appendOverflowNotice(saved, overflowPath)))
             } else {
+                spool?.discard()
                 ToolResult.Error("执行命令失败：${e.message}")
             }
             emit(ToolStreamEvent.Completed(result))
         }
     }
+
+    private fun appendOverflowNotice(output: String, overflowPath: String?): String =
+        overflowPath?.let { path ->
+            "$output\n\n[完整输出已保存到 $path，可用 readFile 工具按行查看]"
+        } ?: output
 }
