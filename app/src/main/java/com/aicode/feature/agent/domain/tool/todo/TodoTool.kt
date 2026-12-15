@@ -134,10 +134,15 @@ class TodoTool @Inject constructor(
         val items = todoItemDao.getBySessionOnce(sessionId)
         val total = items.size
         val completed = items.count { it.status == "COMPLETED" }
+        val pending = items.filter { it.status == "PENDING" || it.status == "IN_PROGRESS" }
+        val now = System.currentTimeMillis()
+        val staleMinutes = pending.minOfOrNull { (now - it.updatedAt).coerceAtLeast(0) / 60_000 } ?: 0
 
         return ToolResult.Success(JsonObject(mapOf(
             "total" to JsonPrimitive(total),
             "completed" to JsonPrimitive(completed),
+            "pending" to JsonPrimitive(pending.size),
+            "staleMinutes" to JsonPrimitive(if (pending.isEmpty()) 0 else staleMinutes),
             "items" to JsonArray(
                 items.map { entity ->
                     JsonObject(mapOf(

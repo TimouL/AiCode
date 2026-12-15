@@ -232,6 +232,7 @@ class AgentRunManagerSlashCommandTest {
             agentDefinitionRepository = agentDefinitionRepository,
             pluginObservations = mockk(relaxed = true),
             workspaceRepository = workspaceRepository,
+            todoReminderStore = mockk(relaxed = true),
             context = context
         )
     }

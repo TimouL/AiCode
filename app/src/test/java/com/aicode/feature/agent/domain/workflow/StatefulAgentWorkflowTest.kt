@@ -69,6 +69,7 @@ class StatefulAgentWorkflowTest {
     private val notificationCenter = mockk<com.aicode.feature.agent.domain.notification.AgentNotificationCenter>(relaxed = true)
     private val eventInjector = mockk<com.aicode.feature.agent.domain.notification.AgentEventInjector>(relaxed = true)
     private val observations = mockk<com.aicode.feature.plugin.runtime.PluginObservationEvents>(relaxed = true)
+    private val todoSyncGate = mockk<com.aicode.feature.agent.domain.todo.TodoSyncGate>()
     private val workflow = StatefulAgentWorkflow(
         toolRegistry = tools,
         aiProviderRepository = providers,
@@ -92,6 +93,7 @@ class StatefulAgentWorkflowTest {
         fileAccess = mockk(relaxed = true),
         pluginHookDispatcher = hooks,
         pluginObservations = observations,
+        todoSyncGate = todoSyncGate,
         appContext = mockk(relaxed = true)
     )
 
@@ -101,6 +103,7 @@ class StatefulAgentWorkflowTest {
         every { SystemClock.elapsedRealtime() } returns 1_000L
         every { tools.getTool(any()) } returns null
         every { prompts.build(any()) } returns "system"
+        coEvery { todoSyncGate.afterBatch(any(), any()) } returns null
         every { provider.providerId } returns "provider"
         every { provider.model } returns "model"
         val config = AIProviderConfig(

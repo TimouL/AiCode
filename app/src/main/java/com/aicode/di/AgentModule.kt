@@ -46,6 +46,7 @@ import com.aicode.feature.agent.domain.tool.todo.TodoTool
 import com.aicode.feature.agent.domain.tool.subagent.TaskTool
 import com.aicode.feature.agent.domain.tool.subagent.MessageParentTool
 import com.aicode.feature.agent.domain.subagent.SubAgentEventBus
+import com.aicode.feature.agent.domain.todo.TodoSyncGate
 import com.aicode.feature.agent.domain.prompt.SystemPromptProvider
 import com.aicode.feature.agent.domain.provider.ProviderInstanceFactory
 import com.aicode.feature.agent.domain.workflow.AgentWorkflow
@@ -454,6 +455,7 @@ object AgentModule {
         fileAccess: FileAccessProvider,
         pluginHookDispatcher: com.aicode.feature.plugin.runtime.PluginHookDispatcher,
         pluginObservations: com.aicode.feature.plugin.runtime.PluginObservationEvents,
+        todoSyncGate: TodoSyncGate,
         @ApplicationContext context: Context
     ): AgentWorkflow {
         return StatefulAgentWorkflow(
@@ -479,6 +481,7 @@ object AgentModule {
             fileAccess,
             pluginHookDispatcher,
             pluginObservations,
+            todoSyncGate,
             context
         )
     }

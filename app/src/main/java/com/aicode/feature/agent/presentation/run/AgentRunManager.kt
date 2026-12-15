@@ -38,6 +38,7 @@ import com.aicode.feature.agent.domain.notification.AgentNotificationCenter
 import com.aicode.feature.agent.domain.notification.AgentNotificationFormatter
 import com.aicode.feature.agent.domain.notification.AgentNotificationKind
 import com.aicode.feature.agent.domain.notification.NotificationOutcome
+import com.aicode.feature.agent.domain.todo.TodoReminderStore
 import com.aicode.feature.agent.domain.notification.PendingNotification
 import com.aicode.feature.agent.domain.skill.Skill
 import com.aicode.feature.agent.domain.subagent.AgentDefinition
@@ -197,6 +198,7 @@ class AgentRunManager @Inject constructor(
     private val agentDefinitionRepository: AgentDefinitionRepository,
     private val pluginObservations: PluginObservationEvents,
     private val workspaceRepository: WorkspaceRepository,
+    private val todoReminderStore: TodoReminderStore,
     @ApplicationContext private val context: Context
 ) {
 
@@ -1876,6 +1878,7 @@ class AgentRunManager @Inject constructor(
         var runError: String? = null
         try {
             agentRunStateStore.started(sessionId)
+            val turnStartedAt = System.currentTimeMillis()
             var failed = false
             val historyStartedNs = System.nanoTime()
             FileLogger.memoryCheckpoint(
@@ -2260,6 +2263,7 @@ class AgentRunManager @Inject constructor(
             }
             turnSucceeded = true
 
+            scope.launch { todoReminderStore.refresh(sessionId, turnStartedAt) }
             sessionUseCase.touch(sessionId, messagePersistenceUseCase.nextTimestamp())
             val finishedState = _agentStates.value[sessionId]
             if (!failed && (finishedState is AgentUIState.Loading || finishedState is AgentUIState.Streaming)) {
