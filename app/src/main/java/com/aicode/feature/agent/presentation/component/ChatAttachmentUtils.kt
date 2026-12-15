@@ -414,3 +414,10 @@ internal fun formatBytes(bytes: Long): String {
         else -> "$bytes B"
     }
 }
+
+internal fun clipboardHasImage(context: Context): Boolean = ClipboardImageReader.hasImage(context)
+
+internal fun clipboardImageUri(context: Context): Uri? = ClipboardImageReader.imageUri(context)
+
+internal fun clipboardImageSignature(context: Context): String? = ClipboardImageReader.signature(context)
+

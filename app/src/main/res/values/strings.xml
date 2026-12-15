@@ -1173,6 +1173,8 @@
     <string name="chat_question_skipped">已跳过，等待补充说明</string>
     <string name="chat_question_no_answer">未选择</string>
     <string name="chat_question_other_answer">其他：%1$s</string>
+    <string name="chat_clipboard_image_hint">剪贴板有图片，点此作为附件插入</string>
+    <string name="chat_clipboard_image_dismiss">不插入这张图</string>
     <string name="chat_tool_calls_count">%1$d 次工具调用</string>
     <string name="chat_turn_running">执行中</string>
     <string name="chat_turn_completed">已完成 %1$s</string>

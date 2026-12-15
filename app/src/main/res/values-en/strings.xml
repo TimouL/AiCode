@@ -1174,6 +1174,8 @@
     <string name="chat_question_skipped">Skipped; waiting for your follow-up</string>
     <string name="chat_question_no_answer">Not selected</string>
     <string name="chat_question_other_answer">Other: %1$s</string>
+    <string name="chat_clipboard_image_hint">An image is in your clipboard. Tap to attach it.</string>
+    <string name="chat_clipboard_image_dismiss">Do not attach this image</string>
     <string name="chat_tool_calls_count">%1$d tool calls</string>
     <string name="chat_turn_running">Running</string>
     <string name="chat_turn_completed">Completed in %1$s</string>

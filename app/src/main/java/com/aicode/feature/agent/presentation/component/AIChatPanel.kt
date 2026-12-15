@@ -659,6 +659,8 @@ fun AIChatPanel(
         viewModel.removeAttachmentDraft(index)
     }
 
+    val clipboardImageHint = rememberClipboardImageHintState()
+
     fun handlePickedAttachments(uris: List<Uri>, images: Boolean) {
         if (uris.isEmpty()) return
         val useDraftCache = viewModel.currentSessionUsesPluginAttachmentWorkflow()
@@ -1570,6 +1572,13 @@ fun AIChatPanel(
                 onFastModeChange = { viewModel.setSessionFastMode(it) },
                 pendingAttachments = pendingAttachments,
                 onRemoveAttachment = ::removePendingAttachment,
+                clipboardImageAvailable = canUploadImages && clipboardImageHint.available,
+                onPasteClipboardImage = {
+                    val uri = clipboardImageUri(context)
+                    clipboardImageHint.dismiss()
+                    if (uri != null) handlePickedAttachments(listOf(uri), images = true)
+                },
+                onDismissClipboardImage = clipboardImageHint.dismiss,
                 canUploadFiles = canUploadFiles,
                 canUploadImages = canUploadImages,
                 onUploadFile = { filePicker.launch(arrayOf("*/*")) },
