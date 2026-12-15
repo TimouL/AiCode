@@ -22,18 +22,26 @@ import com.aicode.feature.workspace.domain.UriPathResolver
 import com.aicode.feature.workspace.domain.model.Workspace
 import com.aicode.feature.workspace.domain.model.WorkspaceType
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.encodeToString
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -73,10 +81,141 @@ class WorkspaceRepository @Inject constructor(
         _addError.value = null
     }
 
+    /** 删除工作区失败提示（受保护/目录残留/远端失败等），消费后置 null。 */
+    private val _deleteError = MutableStateFlow<String?>(null)
+    val deleteError: StateFlow<String?> = _deleteError.asStateFlow()
+
+    /** UI 消费删除失败提示后调用，清除待展示的文案。 */
+    fun consumeDeleteError() {
+        _deleteError.value = null
+    }
+
     companion object {
         private const val TAG = "WorkspaceRepository"
-        private const val DEFAULT_WORKSPACE = "default"
+        const val DEFAULT_WORKSPACE = "default"
         private val json = Json { ignoreUnknownKeys = true }
+
+        /** 默认工作区（本地内部与远程同名 default）受保护，默认不可删除。 */
+        fun isProtectedWorkspace(workspace: Workspace): Boolean =
+            workspace.type != WorkspaceType.EXTERNAL_LOCAL && workspace.name == DEFAULT_WORKSPACE
+
+        /**
+         * 工作区是否允许删除：
+         * - 受保护的默认工作区（default）不可删除；
+         * - 已失联的外部工作区（available == false）允许移除关联；
+         * - 其余可用工作区需确保删除后至少仍留有一个可用工作区。
+         */
+        fun canDeleteWorkspace(workspace: Workspace, workspaces: List<Workspace>): Boolean {
+            if (isProtectedWorkspace(workspace)) return false
+            if (!workspace.available) return true
+            return workspaces.any { it.name != workspace.name && it.available }
+        }
+
+        /**
+         * 校验并解析远程待删除工作区路径：优先沿用列表返回的 [targetPath]，
+         * 仅允许删除 [remoteWorkspacePath] 下的直接子目录，拒绝根目录、自身或路径穿越。
+         */
+        internal fun resolveRemoteDeletePath(
+            remoteWorkspacePath: String,
+            name: String,
+            targetPath: String?
+        ): String? {
+            if (name.isBlank() || name == "." || name == ".." || name.contains('/') || name.contains('\\')) {
+                return null
+            }
+            val wsRoot = remoteWorkspacePath.trimEnd('/')
+            if (wsRoot.isEmpty()) return null
+            val candidate = targetPath?.trimEnd('/')?.takeIf { path ->
+                path.startsWith("$wsRoot/") && path.removePrefix("$wsRoot/") == name
+            } ?: "$wsRoot/$name"
+            if (candidate == "/" || candidate == wsRoot) return null
+            return candidate
+        }
+
+        /**
+         * 安全删除本地内部工作区目录：
+         * - 使用 `NOFOLLOW_LINKS` 判定真目录，绝不跟随符号链接下钻（避免循环链卡死或跨目录误删）；
+         * - 遍历前解除只读目录/文件权限（兼容容器内 Go module / `.git/objects` 等 0555/0444 产物）；
+         * - 短暂重试，兼容刚取消的终端/工具子进程收尾写入导致的瞬时 ENOTEMPTY。
+         */
+        internal suspend fun deleteLocalDirectorySafely(
+            root: File,
+            maxAttempts: Int = 3,
+            retryDelayMs: Long = 150L
+        ): Boolean {
+            val attempts = maxAttempts.coerceAtLeast(1)
+            for (attempt in 1..attempts) {
+                if (deleteLocalDirectoryOnce(root)) return true
+                if (attempt < attempts) delay(retryDelayMs)
+            }
+            return !entryExists(root.toPath())
+        }
+
+        private fun deleteLocalDirectoryOnce(root: File): Boolean {
+            val rootPath = root.toPath()
+            if (!entryExists(rootPath)) return true
+
+            val pending = ArrayDeque<File>()
+            val dirs = ArrayDeque<File>()
+            pending.addLast(root)
+
+            while (pending.isNotEmpty()) {
+                val entry = pending.removeLast()
+                val path = entry.toPath()
+                if (!entryExists(path)) continue
+                if (isRealDirectory(path)) {
+                    makeDirAccessible(entry)
+                    dirs.addLast(entry)
+                    val children = runCatching {
+                        Files.newDirectoryStream(path).use { stream -> stream.map { it.toFile() } }
+                    }.getOrElse {
+                        entry.listFiles()?.toList().orEmpty()
+                    }
+                    children.forEach { pending.addLast(it) }
+                } else {
+                    deleteNonDirectoryEntry(entry, path)
+                }
+            }
+
+            // dirs 按自浅入深顺序入队，逆序弹出即先深后浅逐级删除空目录。
+            while (dirs.isNotEmpty()) {
+                val dir = dirs.removeLast()
+                val dirPath = dir.toPath()
+                if (!entryExists(dirPath)) continue
+                if (runCatching { Files.deleteIfExists(dirPath) }.isFailure) {
+                    makeDirAccessible(dir)
+                    dir.parentFile?.let { if (isRealDirectory(it.toPath())) it.setWritable(true, true) }
+                    runCatching { Files.deleteIfExists(dirPath) }
+                }
+            }
+
+            return !entryExists(rootPath)
+        }
+
+        private fun deleteNonDirectoryEntry(entry: File, path: Path) {
+            if (runCatching { Files.deleteIfExists(path) }.isSuccess) return
+            // 符号链接本身不得 chmod（会跟随目标或对坏链失败），仅给父目录补写权限即可 unlink。
+            entry.parentFile?.let { if (isRealDirectory(it.toPath())) it.setWritable(true, true) }
+            if (!Files.isSymbolicLink(path)) {
+                runCatching { entry.setWritable(true, true) }
+            }
+            runCatching { Files.deleteIfExists(path) }
+        }
+
+        private fun makeDirAccessible(dir: File) {
+            runCatching {
+                dir.setReadable(true, true)
+                dir.setWritable(true, true)
+                dir.setExecutable(true, true)
+            }
+        }
+
+        private fun entryExists(path: Path): Boolean =
+            Files.exists(path, LinkOption.NOFOLLOW_LINKS)
+
+        private fun isRealDirectory(path: Path): Boolean = runCatching {
+            Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).isDirectory
+        }.getOrDefault(false)
 
         /** 外部工作区记录 → 工作区列表；[isDir] 判定目录当前是否存在，决定 available。 */
         internal fun mapExternalWorkspaces(
@@ -310,18 +449,50 @@ class WorkspaceRepository @Inject constructor(
             }
         }
 
-    /** 同步执行远程命令并返回退出码。 */
-    private suspend fun execRemoteExit(command: String): Int =
+    /** 同步执行远程命令并返回退出码与合并输出（并发排空 stderr，避免通道阻塞）。 */
+    private data class RemoteExecResult(val exitCode: Int, val output: String)
+
+    private suspend fun execRemoteResult(command: String): RemoteExecResult =
         withContext(Dispatchers.IO) {
             val session = remoteSshConnection.startExecSession(command)
             try {
-                java.io.BufferedReader(java.io.InputStreamReader(session.inputStream)).readText()
+                var stdout = ""
+                var stderr = ""
+                coroutineScope {
+                    val stderrJob = launch {
+                        stderr = runCatching {
+                            java.io.BufferedReader(java.io.InputStreamReader(session.errorStream)).readText()
+                        }.getOrDefault("")
+                    }
+                    stdout = java.io.BufferedReader(java.io.InputStreamReader(session.inputStream)).readText()
+                    stderrJob.join()
+                }
                 runCatching { session.close() }
-                session.exitStatus ?: -1
+                val merged = buildString {
+                    if (stdout.isNotBlank()) append(stdout.trim())
+                    if (stderr.isNotBlank()) {
+                        if (isNotEmpty()) append('\n')
+                        append(stderr.trim())
+                    }
+                }
+                RemoteExecResult(exitCode = session.exitStatus ?: -1, output = merged)
+            } catch (e: CancellationException) {
+                runCatching { session.close() }
+                throw e
             } catch (e: Exception) {
                 runCatching { session.close() }
-                -1
+                throw e
             }
+        }
+
+    /** 同步执行远程命令并返回退出码。 */
+    private suspend fun execRemoteExit(command: String): Int =
+        try {
+            execRemoteResult(command).exitCode
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            -1
         }
 
     /** 切换当前工作区并持久化。 */
@@ -447,42 +618,141 @@ class WorkspaceRepository @Inject constructor(
         runCatching { context.contentResolver.releasePersistableUriPermission(uri, flags) }
     }
 
-    /** 删除工作区。内部/远程工作区连同文件与会话记录删除；外部本地工作区只解除关联，不删除物理目录，
-     *  其会话记录是否一并删除由「偏好设置」中的开关决定。
-     *  若删的是当前工作区，则自动切到剩余的第一个。 */
-    suspend fun deleteWorkspace(name: String) = withContext(Dispatchers.IO) {
-        val target = _workspaces.value.firstOrNull { it.name == name }
-        if (isLocal() && target?.type == WorkspaceType.EXTERNAL_LOCAL) {
-            val records = readExternalWorkspaces()
-            val removed = records.firstOrNull { it.name == name }
-            writeExternalWorkspaces(records.filterNot { it.name == name })
-            removed?.let { record ->
-                runCatching {
-                    context.contentResolver.releasePersistableUriPermission(
+    /** 删除工作区。默认工作区（default）受保护不可删除；内部/远程工作区确认目录删除后再清理会话记录；
+     *  外部本地工作区只解除关联，不删除物理目录，其会话记录是否一并删除由「偏好设置」中的开关决定。
+     *  若删的是当前工作区，则显式切到剩余可用工作区（优先 default），不误弹工作区不可用提示。 */
+    suspend fun deleteWorkspace(name: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val snapshot = _workspaces.value
+        val target = snapshot.firstOrNull { it.name == name } ?: run {
+            refreshWorkspaces()
+            _workspaces.value.firstOrNull { it.name == name }
+        } ?: return@withContext Result.success(Unit)
+
+        if (isProtectedWorkspace(target)) {
+            val msg = context.getString(R.string.workspace_delete_protected, target.name)
+            _deleteError.value = msg
+            FileLogger.w(TAG, "拒绝删除默认受保护工作区: ${target.name}")
+            return@withContext Result.failure(IllegalStateException(msg))
+        }
+        if (!canDeleteWorkspace(target, _workspaces.value)) {
+            val msg = context.getString(R.string.workspace_delete_last_available)
+            _deleteError.value = msg
+            FileLogger.w(TAG, "拒绝删除最后一个可用工作区: ${target.name}")
+            return@withContext Result.failure(IllegalStateException(msg))
+        }
+
+        val wasCurrent = _current.value?.name == target.name
+
+        try {
+            if (isLocal() && target.type == WorkspaceType.EXTERNAL_LOCAL) {
+                val records = readExternalWorkspaces()
+                val removed = records.firstOrNull { it.name == target.name }
+                writeExternalWorkspaces(records.filterNot { it.name == target.name })
+                removed?.let { record ->
+                    releaseUriGrant(
                         Uri.parse(record.uri),
                         android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
                             android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                     )
                 }
-            }
-            if (generalSettingsRepository.deleteExternalWorkspaceSessions()) {
+                if (generalSettingsRepository.deleteExternalWorkspaceSessions()) {
+                    sessionUseCase.deleteSessionsByWorkspace(target.path)
+                }
+                FileLogger.i(TAG, "移除外部工作区关联: ${target.name}")
+            } else if (isLocal()) {
+                val dir = resolveLocalInternalDir(target.name)
+                if (dir == null) {
+                    val reason = context.getString(R.string.workspace_delete_dir_residual)
+                    return@withContext failDelete(target.name, reason)
+                }
+                val deleted = deleteLocalDirectorySafely(dir)
+                if (!deleted) {
+                    val reason = context.getString(R.string.workspace_delete_dir_residual)
+                    FileLogger.e(TAG, "本地工作区目录残留，未删除会话: ${dir.absolutePath}")
+                    refreshWorkspaces()
+                    return@withContext failDelete(target.name, reason)
+                }
                 sessionUseCase.deleteSessionsByWorkspace(target.path)
+                FileLogger.i(TAG, "删除本地内部工作区: ${target.name}")
+            } else {
+                val cfg = remoteSshConnection.config
+                if (cfg == null || !remoteSshConnection.isConnected()) {
+                    val reason = context.getString(R.string.workspace_delete_ssh_disconnected)
+                    FileLogger.w(TAG, "远程删除工作区失败（SSH 未连接）: ${target.name}")
+                    return@withContext failDelete(target.name, reason)
+                }
+                val wsRoot = pathHomeResolver.expandHome(cfg.remoteWorkspacePath.trimEnd('/'))
+                val remotePath = resolveRemoteDeletePath(wsRoot, target.name, target.path)
+                if (remotePath == null) {
+                    val reason = context.getString(R.string.workspace_delete_dir_residual)
+                    FileLogger.e(TAG, "远程删除路径校验失败: wsRoot=$wsRoot, name=${target.name}, path=${target.path}")
+                    return@withContext failDelete(target.name, reason)
+                }
+                val quoted = shellQuote(remotePath)
+                var result = execRemoteResult("rm -rf $quoted")
+                if (result.exitCode != 0) {
+                    // 兼容容器/构建工具产生的只读目录（0555/0444），补所有者读写执行权后重试一次。
+                    result = execRemoteResult("chmod -R u+rwx $quoted 2>/dev/null; rm -rf $quoted")
+                }
+                val stillExists = execRemoteExit("test -e $quoted") == 0
+                if (result.exitCode != 0 || stillExists) {
+                    val detail = result.output.lineSequence().firstOrNull { it.isNotBlank() }
+                        ?: context.getString(R.string.workspace_delete_dir_residual)
+                    FileLogger.e(TAG, "远程删除工作区失败: $remotePath (exit=${result.exitCode}, detail=$detail)")
+                    refreshWorkspaces()
+                    return@withContext failDelete(target.name, detail)
+                }
+                sessionUseCase.deleteSessionsByWorkspace(target.path)
+                FileLogger.i(TAG, "删除远程工作区: ${target.name} ($remotePath)")
             }
-            FileLogger.i(TAG, "移除外部工作区关联: $name")
-        } else if (isLocal()) {
-            File(projectsRoot, name).deleteRecursively()
-            target?.let { sessionUseCase.deleteSessionsByWorkspace(it.path) }
-        } else {
-            val cfg = remoteSshConnection.config
-            if (cfg != null) {
-                val remotePath = "${pathHomeResolver.expandHome(cfg.remoteWorkspacePath).trimEnd('/')}/$name"
-                runCatching { execRemoteExit("rm -rf ${shellQuote(remotePath)}") }
-                    .onFailure { FileLogger.e(TAG, "远程删除工作区失败: $remotePath", it) }
+
+            _workspaces.value = if (isLocal()) refreshLocalWorkspaces() else refreshRemoteWorkspaces()
+            if (wasCurrent) {
+                switchAfterDeletingCurrent()
+            } else {
+                ensureCurrentReachable()
             }
-            target?.let { sessionUseCase.deleteSessionsByWorkspace(it.path) }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val detail = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+            FileLogger.e(TAG, "删除工作区异常: ${target.name}", e)
+            runCatching { refreshWorkspaces() }
+            failDelete(target.name, detail, e)
         }
-        refreshWorkspaces()
-        FileLogger.i(TAG, "删除工作区: $name")
+    }
+
+    private fun resolveLocalInternalDir(name: String): File? {
+        if (name.isBlank() || name == "." || name == ".." || name.contains('/') || name.contains('\\')) {
+            return null
+        }
+        val dir = File(projectsRoot, name)
+        return dir.takeIf { it.parentFile == projectsRoot }
+    }
+
+    private fun failDelete(name: String, reason: String, cause: Throwable? = null): Result<Unit> {
+        val msg = context.getString(R.string.workspace_delete_failed, name, reason)
+        _deleteError.value = msg
+        return Result.failure(IllegalStateException(msg, cause))
+    }
+
+    /** 删除当前工作区后的显式切换（优先切回 default，不触发「工作区不可用」异常提示）。 */
+    private suspend fun switchAfterDeletingCurrent() {
+        var next = _workspaces.value.firstOrNull { it.name == DEFAULT_WORKSPACE && it.available }
+            ?: _workspaces.value.firstOrNull { it.available }
+        if (next == null && isLocal()) {
+            next = createLocalFallbackWorkspace()
+        }
+        _current.value = next
+        context.workspaceDataStore.edit { prefs ->
+            if (next != null) prefs[currentNameKey] = next.name else prefs.remove(currentNameKey)
+        }
+        if (next != null && !isLocal()) {
+            remoteSshConnection.updateWorkspaceSymlink(next.path)
+            syncRemoteCredentials(next.path)
+        }
+        FileLogger.i(TAG, "删除当前工作区后切换到: ${next?.name}")
     }
 
     /** 外部本地工作区持久化记录。 */

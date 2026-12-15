@@ -8,8 +8,10 @@ import com.aicode.feature.settings.data.repository.ExecutionModeHolder
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.model.Workspace
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
@@ -36,6 +38,14 @@ class WorkspaceViewModel @Inject constructor(
 
     /** 添加外部本地工作区失败提示（目录不可写/无法解析等）。 */
     val addError: StateFlow<String?> = repository.addError
+
+    /** 删除工作区失败提示（受保护/目录残留/远端失败等）。 */
+    val deleteError: StateFlow<String?> = repository.deleteError
+
+    /** 正在删除中的工作区名（非 null 时禁用切换与其他删除操作，防止重复点击）。 */
+    private val _deletingWorkspaceName = MutableStateFlow<String?>(null)
+    val deletingWorkspaceName: StateFlow<String?> = _deletingWorkspaceName.asStateFlow()
+
     val externalWarningDismissed: StateFlow<Boolean> = repository.externalWarningDismissed
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
@@ -51,6 +61,11 @@ class WorkspaceViewModel @Inject constructor(
     /** 消费添加外部工作区失败提示，避免重复弹 Toast。 */
     fun consumeAddError() {
         repository.consumeAddError()
+    }
+
+    /** 消费删除工作区失败提示，避免重复弹 Toast。 */
+    fun consumeDeleteError() {
+        repository.consumeDeleteError()
     }
 
     init {
@@ -88,7 +103,15 @@ class WorkspaceViewModel @Inject constructor(
         onResult(ws)
     }
 
-    fun deleteWorkspace(name: String) = viewModelScope.launch {
-        runCatching { repository.deleteWorkspace(name) }
+    fun deleteWorkspace(name: String) {
+        if (_deletingWorkspaceName.value != null) return
+        viewModelScope.launch {
+            _deletingWorkspaceName.value = name
+            try {
+                repository.deleteWorkspace(name)
+            } finally {
+                _deletingWorkspaceName.value = null
+            }
+        }
     }
 }

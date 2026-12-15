@@ -1795,6 +1795,11 @@
     <string name="workspace_empty_hint">No workspaces, tap %1$s to create one</string>
     <string name="workspace_delete">Delete Workspace</string>
     <string name="workspace_delete_confirm">Delete "%1$s"? All files in this directory and this workspace\'s chats will be deleted and cannot be undone.</string>
+    <string name="workspace_delete_protected">Default workspace "%1$s" cannot be deleted</string>
+    <string name="workspace_delete_last_available">At least one available workspace must remain</string>
+    <string name="workspace_delete_failed">Failed to delete workspace "%1$s": %2$s</string>
+    <string name="workspace_delete_ssh_disconnected">SSH is not connected</string>
+    <string name="workspace_delete_dir_residual">Directory could not be fully removed; check permissions or active processes</string>
     <string name="workspace_new_workspace">New Workspace</string>
     <string name="workspace_name_hint">e.g. my-project</string>
     <string name="workspace_name_exists">A workspace with this name already exists</string>

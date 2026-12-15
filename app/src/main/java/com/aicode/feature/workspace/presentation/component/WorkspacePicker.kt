@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -50,6 +51,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.aicode.core.theme.Radius
 import com.aicode.core.theme.Spacing
+import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.model.Workspace
 import com.aicode.feature.workspace.domain.model.WorkspaceType
 import com.aicode.feature.workspace.presentation.WorkspaceViewModel
@@ -174,6 +176,8 @@ private fun WorkspaceSelectionHost(
     val current by viewModel.current.collectAsStateWithLifecycle()
     val isLocalMode by viewModel.isLocalMode.collectAsStateWithLifecycle()
     val addError by viewModel.addError.collectAsStateWithLifecycle()
+    val deleteError by viewModel.deleteError.collectAsStateWithLifecycle()
+    val deletingWorkspaceName by viewModel.deletingWorkspaceName.collectAsStateWithLifecycle()
     val externalWarningDismissed by viewModel.externalWarningDismissed.collectAsStateWithLifecycle()
     val deleteExternalWorkspaceSessions by viewModel.deleteExternalWorkspaceSessions.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -196,6 +200,14 @@ private fun WorkspaceSelectionHost(
         if (addError != null) {
             Toast.makeText(context, addError, Toast.LENGTH_LONG).show()
             viewModel.consumeAddError()
+        }
+    }
+
+    // 删除工作区失败提示：消费后清除，避免重复弹 Toast
+    LaunchedEffect(deleteError) {
+        if (deleteError != null) {
+            Toast.makeText(context, deleteError, Toast.LENGTH_LONG).show()
+            viewModel.consumeDeleteError()
         }
     }
 
@@ -233,6 +245,7 @@ private fun WorkspaceSelectionHost(
             workspaces = workspaces,
             current = current,
             isLocalMode = isLocalMode,
+            deletingWorkspaceName = deletingWorkspaceName,
             onAddExternal = {
                 if (externalWarningDismissed) folderLauncher.launch(null)
                 else showExternalWarning = true
@@ -314,6 +327,7 @@ private fun WorkspaceSheet(
     workspaces: List<Workspace>,
     current: Workspace?,
     isLocalMode: Boolean,
+    deletingWorkspaceName: String?,
     onAddExternal: () -> Unit,
     onSelect: (Workspace) -> Unit,
     onCreate: (String) -> Unit,
@@ -325,6 +339,7 @@ private fun WorkspaceSheet(
     val sheetState = rememberModalBottomSheetState()
     var showCreateDialog by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<Workspace?>(null) }
+    val isDeleting = deletingWorkspaceName != null
     val createWorkspaceLabel = stringResource(
         if (isLocalMode) R.string.workspace_new_internal else R.string.workspace_new_workspace
     )
@@ -351,13 +366,13 @@ private fun WorkspaceSheet(
                     modifier = Modifier.weight(1f)
                 )
                 if (isLocalMode) {
-                    TextButton(onClick = onAddExternal) {
+                    TextButton(onClick = onAddExternal, enabled = !isDeleting) {
                         Icon(FeatherIcons.HardDrive, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(Spacing.xs))
                         Text(stringResource(R.string.workspace_add_external))
                     }
                 }
-                TextButton(onClick = { showCreateDialog = true }) {
+                TextButton(onClick = { showCreateDialog = true }, enabled = !isDeleting) {
                     Icon(FeatherIcons.Plus, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(Spacing.xs))
                     Text(createWorkspaceLabel)
@@ -380,7 +395,9 @@ private fun WorkspaceSheet(
                         WorkspaceRow(
                             workspace = ws,
                             selected = ws.name == current?.name,
-                            canDelete = workspaces.size > 1,
+                            canDelete = WorkspaceRepository.canDeleteWorkspace(ws, workspaces),
+                            deleting = ws.name == deletingWorkspaceName,
+                            interactionEnabled = !isDeleting,
                             onClick = { onSelect(ws) },
                             onDelete = { pendingDelete = ws }
                         )
@@ -438,6 +455,8 @@ private fun WorkspaceRow(
     workspace: Workspace,
     selected: Boolean,
     canDelete: Boolean,
+    deleting: Boolean,
+    interactionEnabled: Boolean,
     onClick: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -451,7 +470,7 @@ private fun WorkspaceRow(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(Radius.sm))
-            .clickable(enabled = !disabled, onClick = onClick)
+            .clickable(enabled = !disabled && interactionEnabled, onClick = onClick)
             .padding(horizontal = Spacing.md, vertical = Spacing.md),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -496,18 +515,27 @@ private fun WorkspaceRow(
                 )
             }
         }
-        if (canDelete) {
+        if (deleting) {
             Box(
-                modifier = Modifier
-                    .size(32.dp)
-                    .clip(RoundedCornerShape(Radius.sm))
-                    .clickable(onClick = onDelete),
+                modifier = Modifier.size(40.dp),
                 contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp
+                )
+            }
+        } else if (canDelete) {
+            IconButton(
+                onClick = onDelete,
+                enabled = interactionEnabled,
+                modifier = Modifier.size(40.dp)
             ) {
                 Icon(
                     FeatherIcons.Trash2,
                     contentDescription = stringResource(R.string.common_delete),
-                    tint = MaterialTheme.colorScheme.error,
+                    tint = if (interactionEnabled) MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(18.dp)
                 )
             }
