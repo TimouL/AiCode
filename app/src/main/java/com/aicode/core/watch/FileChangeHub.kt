@@ -2,33 +2,47 @@ package com.aicode.core.watch
 
 import android.os.FileObserver
 import com.aicode.core.util.FileLogger
+import com.aicode.feature.agent.domain.container.BackendExecutionBinding
+import com.aicode.feature.agent.domain.container.BackendExecutionContext
 import com.aicode.feature.agent.domain.container.ContainerInstaller
-import com.aicode.feature.settings.data.repository.ExecutionMode
+import com.aicode.feature.agent.domain.container.ExecutionBackend
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.WorkspacePathMapper
+import com.aicode.feature.workspace.domain.model.Workspace
 import java.io.File
-import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ClosedReceiveChannelException
+import kotlinx.coroutines.channels.ClosedSendChannelException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -47,12 +61,35 @@ import kotlinx.coroutines.withTimeoutOrNull
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 @Singleton
-class FileChangeHub @Inject constructor(
+class FileChangeHub internal constructor(
     private val workspaceRepository: WorkspaceRepository,
+    private val executionBackendRegistry: ExecutionBackendRegistry,
     private val containerInstaller: ContainerInstaller,
     private val pathMapper: WorkspacePathMapper,
-    private val executionModeHolder: ExecutionModeHolder
+    private val executionModeHolder: ExecutionModeHolder,
+    private val remoteFileWatchHub: RemoteFileWatchHub,
+    private val ioDispatcher: CoroutineDispatcher,
+    mainDispatcher: CoroutineDispatcher
 ) {
+    @Inject
+    constructor(
+        workspaceRepository: WorkspaceRepository,
+        executionBackendRegistry: ExecutionBackendRegistry,
+        containerInstaller: ContainerInstaller,
+        pathMapper: WorkspacePathMapper,
+        executionModeHolder: ExecutionModeHolder,
+        remoteFileWatchHub: RemoteFileWatchHub
+    ) : this(
+        workspaceRepository,
+        executionBackendRegistry,
+        containerInstaller,
+        pathMapper,
+        executionModeHolder,
+        remoteFileWatchHub,
+        Dispatchers.IO,
+        Dispatchers.Main.immediate
+    )
+
     companion object {
         private const val TAG = "FileChangeHub"
 
@@ -102,13 +139,15 @@ class FileChangeHub @Inject constructor(
             FileObserver.MOVED_FROM or FileObserver.CLOSE_WRITE
     }
 
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
     /** FileObserver 必须绑定有 Looper 的线程创建与 startWatching，故观察器起停统一走主线程。 */
-    private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainScope = CoroutineScope(SupervisorJob() + mainDispatcher)
 
     /** 宿主目录路径 → 该目录的观察器（多个订阅共享同一个）。 */
     private val dirWatches = ConcurrentHashMap<String, DirWatch>()
+    private val pendingStops = HashMap<String, Job>()
+
+    // 嵌套取锁只允许 lifecycleLock → dirLock；观察器向订阅回调前必须释放 dirLock。
+    private val dirLock = Any()
 
     /** 两个根都订阅，递归。 */
     fun watchAll(
@@ -132,7 +171,10 @@ class FileChangeHub @Inject constructor(
 
     /**
      * 订阅当前工作区（跟随工作区切换自动重建）。[containerSubPath] 是容器路径，默认整个工作区根。
-     * 远程模式下工作区在服务器上、宿主没有对应目录，订阅退化为空流。
+     * 当前没有匹配前台后端的工作区、远程模式或绑定失效时订阅退化为空流。
+     *
+     * 无运行绑定时跟随前台工作区选择；处于 [BackendExecutionContext] 绑定中时固定使用绑定快照的
+     * 工作区，不随前台切换，后端失效时正常结束订阅而不是抛出未捕获异常。
      */
     fun watchWorkspace(
         containerSubPath: String = CONTAINER_ROOT,
@@ -140,17 +182,59 @@ class FileChangeHub @Inject constructor(
         filter: WatchFilter = WatchFilter.DEFAULT,
         fallbackPoll: Boolean = true,
         batchWindowMs: Int = DEFAULT_BATCH_WINDOW_MS
-    ): Flow<FileChangeBatch> = workspaceRepository.current
-        .map { workspaceRepository.currentPath() }
+    ): Flow<FileChangeBatch> = flow {
+        val binding = BackendExecutionContext.binding()
+        if (binding != null) {
+            emitAll(
+                watchBoundWorkspace(
+                    binding = binding,
+                    containerSubPath = containerSubPath,
+                    recursive = recursive,
+                    filter = filter,
+                    fallbackPoll = fallbackPoll,
+                    batchWindowMs = batchWindowMs
+                )
+            )
+        } else {
+            emitAll(
+                watchForegroundWorkspace(
+                    containerSubPath = containerSubPath,
+                    recursive = recursive,
+                    filter = filter,
+                    fallbackPoll = fallbackPoll,
+                    batchWindowMs = batchWindowMs
+                )
+            )
+        }
+    }
+
+    /**
+     * 无绑定的长生命周期订阅跟随前台工作区。直接使用 emission 里的工作区路径，不在 map 中重读
+     * [WorkspaceRepository.currentPath]，并按后端实例区分监听，避免同名路径跨实例复用 inotify。
+     */
+    private fun watchForegroundWorkspace(
+        containerSubPath: String,
+        recursive: Boolean,
+        filter: WatchFilter,
+        fallbackPoll: Boolean,
+        batchWindowMs: Int
+    ): Flow<FileChangeBatch> = combine(
+        workspaceRepository.current,
+        executionBackendRegistry.activeBackend
+    ) { workspace, backend ->
+        workspace
+            ?.takeIf { it.instanceId == backend.instanceId }
+            ?.let { ForegroundWorkspace(backend, backend.environmentCacheKey(), it) }
+    }
         .distinctUntilChanged()
-        .flatMapLatest {
-            if (executionModeHolder.currentMode() == ExecutionMode.REMOTE_SSH) {
+        .flatMapLatest { target ->
+            if (target == null) {
                 emptyFlow()
             } else {
-                watchHostDir(
-                    hostDir = pathMapper.toHostFile(containerSubPath),
-                    containerRootPath = containerSubPath.trimEnd('/'),
-                    root = ChangeRoot.WORKSPACE,
+                watchWorkspaceRoot(
+                    backend = target.backend,
+                    workspace = target.workspace,
+                    containerSubPath = containerSubPath,
                     recursive = recursive,
                     filter = filter,
                     fallbackPoll = fallbackPoll,
@@ -158,6 +242,73 @@ class FileChangeHub @Inject constructor(
                 )
             }
         }
+
+    /**
+     * 有运行绑定的订阅固定在绑定的工作区快照上；前台工作区变化只作为失效探针，不改变监听根。
+     * 后端实例被替换或环境刷新后取消宿主监听并正常结束，由调用方按新的运行范围重新订阅。
+     * 每批事件送出前再校验一次绑定，避免切换瞬间已捕获但尚未投递的事件流入新环境。
+     */
+    private fun watchBoundWorkspace(
+        binding: BackendExecutionBinding,
+        containerSubPath: String,
+        recursive: Boolean,
+        filter: WatchFilter,
+        fallbackPoll: Boolean,
+        batchWindowMs: Int
+    ): Flow<FileChangeBatch> = channelFlow {
+        if (!binding.isAvailable(executionBackendRegistry)) return@channelFlow
+        val workspace = binding.workspace ?: return@channelFlow
+        val watcher = launch {
+            watchWorkspaceRoot(
+                backend = binding.backend,
+                workspace = workspace,
+                containerSubPath = containerSubPath,
+                recursive = recursive,
+                filter = filter,
+                fallbackPoll = fallbackPoll,
+                batchWindowMs = batchWindowMs
+            )
+                .takeWhile { binding.isAvailable(executionBackendRegistry) }
+                .collect { send(it) }
+        }
+        val lifecycle = launch {
+            combine(
+                workspaceRepository.current,
+                executionBackendRegistry.activeBackend
+            ) { _, _ -> Unit }
+                .collect {
+                    if (!binding.isAvailable(executionBackendRegistry)) watcher.cancel()
+                }
+        }
+        try {
+            watcher.join()
+        } finally {
+            lifecycle.cancel()
+        }
+    }
+
+    /** 本地宿主监听仅在绑定后端支持文件监控且不是远程环境时建立。 */
+    private fun watchWorkspaceRoot(
+        backend: ExecutionBackend,
+        workspace: Workspace,
+        containerSubPath: String,
+        recursive: Boolean,
+        filter: WatchFilter,
+        fallbackPoll: Boolean,
+        batchWindowMs: Int
+    ): Flow<FileChangeBatch> {
+        val caps = backend.capabilities
+        if (!caps.fileWatch || caps.isRemoteEnvironment || workspace.path.isBlank()) return emptyFlow()
+        return watchHostDir(
+            hostDir = pathMapper.toHostFile(containerSubPath, workspace.path),
+            containerRootPath = containerSubPath.trimEnd('/'),
+            root = ChangeRoot.WORKSPACE,
+            recursive = recursive,
+            filter = filter,
+            fallbackPoll = fallbackPoll,
+            batchWindowMs = batchWindowMs
+        )
+    }
 
     /** 订阅 AI 配置目录（`~/.aicode`）下的子路径，[containerSubPath] 为空表示该目录本身。 */
     fun watchAicode(
@@ -177,6 +328,53 @@ class FileChangeHub @Inject constructor(
             fallbackPoll = fallbackPoll,
             batchWindowMs = batchWindowMs
         )
+    }
+
+    /**
+     * 订阅任意远端目录。远端没有宿主 [File]，由 [RemoteFileWatchHub] 按根共享轮询。
+     *
+     * 远程 SSH 下目标落在当前工作区内时，统一订阅工作区根一次（递归），再按目标路径过滤事件，
+     * 使同一工作区里的多个子路径订阅共享同一次快照；目标在工作区外仍按自身根订阅。
+     * 过滤只丢弃范围外明细，[FileChangeBatch.truncated] 信号原样保留。
+     */
+    fun watchRemoteDir(rootPath: String, recursive: Boolean = false): Flow<FileChangeBatch> {
+        val root = trimRemotePath(rootPath)
+        val workspaceRoot = if (executionModeHolder.capabilities().isRemoteEnvironment) {
+            trimRemotePath(workspaceRepository.currentPath()).takeIf { it.isNotEmpty() && it != "/" }
+        } else {
+            null
+        }
+        val sharedRoot = workspaceRoot?.takeIf { root == it || root.startsWith("$it/") }
+            ?: return remoteFileWatchHub.watch(rootPath, recursive)
+        return remoteFileWatchHub.watch(sharedRoot, recursive = true)
+            .mapNotNull { batch -> filterRemoteBatch(batch, root, recursive) }
+    }
+
+    /** 去掉尾斜杠（根 `/` 除外），让前缀比较不受 `<root>/` 写法影响。 */
+    private fun trimRemotePath(path: String): String =
+        if (path.length > 1) path.trimEnd('/') else path
+
+    /**
+     * 只保留 [rootPath] 自身与其子树的事件；非递归只保留直接子项。文件根没有子项，
+     * 因此只可能匹配到精确路径。整批都被滤掉且未截断时返回 null 不上报。
+     */
+    private fun filterRemoteBatch(
+        batch: FileChangeBatch,
+        rootPath: String,
+        recursive: Boolean
+    ): FileChangeBatch? {
+        val kept = batch.changes.filter { inRemoteScope(it.containerPath, rootPath, recursive) }
+        if (kept.size == batch.changes.size) return batch
+        if (kept.isEmpty() && !batch.truncated) return null
+        return FileChangeBatch(kept, batch.truncated)
+    }
+
+    private fun inRemoteScope(changePath: String, rootPath: String, recursive: Boolean): Boolean {
+        val path = trimRemotePath(changePath)
+        if (path == rootPath) return true
+        if (!path.startsWith("$rootPath/")) return false
+        if (recursive) return true
+        return !path.removePrefix("$rootPath/").contains('/')
     }
 
     /**
@@ -200,7 +398,8 @@ class FileChangeHub @Inject constructor(
             recursive = recursive,
             filter = filter,
             fallbackPoll = fallbackPoll,
-            windowMs = batchWindowMs
+            windowMs = batchWindowMs,
+            parentJob = currentCoroutineContext()[Job]
         )
         try {
             subscription.start()
@@ -209,6 +408,12 @@ class FileChangeHub @Inject constructor(
             subscription.stop()
         }
     }
+
+    private data class ForegroundWorkspace(
+        val backend: ExecutionBackend,
+        val environmentKey: String,
+        val workspace: Workspace
+    )
 
     private data class RawEvent(val hostPath: String, val kind: ChangeKind)
 
@@ -220,7 +425,8 @@ class FileChangeHub @Inject constructor(
         private val recursive: Boolean,
         private val filter: WatchFilter,
         private val fallbackPoll: Boolean,
-        private val windowMs: Int
+        private val windowMs: Int,
+        parentJob: Job?
     ) {
         private val events = Channel<RawEvent>(
             capacity = MAX_PENDING_EVENTS,
@@ -232,20 +438,36 @@ class FileChangeHub @Inject constructor(
         )
         val batches: Flow<FileChangeBatch> = batchesChannel.receiveAsFlow()
 
-        private val myDirs = ConcurrentHashMap.newKeySet<String>()
+        private val lifecycleLock = Any()
+        private val subscriptionJob = SupervisorJob(parentJob)
+
+        /**
+         * 订阅内协程的兜底处理器：任何漏网的异常只落日志，不冒到 `Thread.uncaughtExceptionHandler`
+         * 去弹崩溃页。文件监听是纯后台增量能力，单次失败丢一批事件即可，不值得让整个进程陪葬。
+         */
+        private val scope = CoroutineScope(
+            subscriptionJob + ioDispatcher + CoroutineExceptionHandler { _, e ->
+                FileLogger.e(TAG, "订阅协程未捕获异常: ${rootDir.absolutePath}", e)
+            }
+        )
+        private val myDirs = HashMap<String, DirWatch>()
+
+        /** 由 [stop] 在调用方线程写入、由 [mergeLoop] 在 IO 线程读取，故需 volatile 保证可见性。 */
+        @Volatile
+        private var stopped = false
 
         @Volatile
         private var rules: IgnoreRules = IgnoreRules.of(filter, emptyList())
-        private var mergeJob: Job? = null
         private var pollJob: Job? = null
-        private var attachJob: Job? = null
 
         fun start() {
+            subscriptionJob.ensureActive()
             rules = IgnoreRules.of(
                 filter,
                 if (filter.followGitignore) readGitignorePatterns(rootDir) else emptyList()
             )
-            mergeJob = ioScope.launch { mergeLoop() }
+            subscriptionJob.ensureActive()
+            scope.launch { mergeLoop() }
             if (rootDir.isDirectory) {
                 attachTree()
             } else {
@@ -253,16 +475,23 @@ class FileChangeHub @Inject constructor(
             }
         }
 
+        /**
+         * 停止订阅。**先关通道再取消作业**：让挂在 `receive` 上的协程以
+         * `ClosedReceiveChannelException` 退出（经 [mergeLoop] 消化为正常返回），
+         * 而不是先被取消、再在恢复时撞上已关闭的通道。
+         */
         fun stop() {
-            mergeJob?.cancel()
-            mergeJob = null
-            pollJob?.cancel()
-            pollJob = null
-            attachJob?.cancel()
-            attachJob = null
-            for (path in myDirs) dirWatches[path]?.unsubscribe(this)
-            myDirs.clear()
+            val stops = synchronized(lifecycleLock) {
+                if (stopped) return
+                stopped = true
+                synchronized(dirLock) {
+                    myDirs.values.mapNotNull { it.unsubscribe(this) }
+                }.also { myDirs.clear() }
+            }
+            events.cancel()
             batchesChannel.close()
+            subscriptionJob.cancel()
+            stops.forEach { it.start() }
         }
 
         private fun attachTree() {
@@ -272,70 +501,95 @@ class FileChangeHub @Inject constructor(
 
         /** 订阅根暂不存在：等它出现再挂 watch，出现本身算一次变更。 */
         private fun awaitRoot() {
-            attachJob = ioScope.launch {
-                while (isActive && !rootDir.isDirectory) delay(ROOT_WAIT_INTERVAL_MS)
-                if (!isActive) return@launch
-                events.trySend(RawEvent(rootDir.absolutePath, ChangeKind.CREATED))
-                attachTree()
+            val job = synchronized(lifecycleLock) {
+                if (stopped || !subscriptionJob.isActive) return
+                scope.launch(start = CoroutineStart.LAZY) {
+                    while (isActive && !rootDir.isDirectory) delay(ROOT_WAIT_INTERVAL_MS)
+                    subscriptionJob.ensureActive()
+                    events.trySend(RawEvent(rootDir.absolutePath, ChangeKind.CREATED))
+                    attachTree()
+                }
             }
+            job.start()
         }
 
         /** 递归注册目录；剪枝只针对父路径段，故先判后注册。[reportNew] 为真时对新挂上的目录补报其存量直接子项。 */
         private fun registerTree(dir: File, reportNew: Boolean) {
+            subscriptionJob.ensureActive()
             val parts = relativePartsOf(rootDir, dir)
             if (parts.isNotEmpty() && rules.isIgnoredDir(parts)) return
             register(dir, reportNew)
             if (!recursive) return
-            dir.listFiles()?.forEach { child -> if (child.isDirectory) registerTree(child, reportNew) }
+            subscriptionJob.ensureActive()
+            dir.listFiles()?.forEach { child ->
+                subscriptionJob.ensureActive()
+                if (child.isDirectory) registerTree(child, reportNew)
+            }
         }
 
         private fun register(dir: File, reportNew: Boolean) {
-            val path = dir.absolutePath
-            if (!myDirs.add(path)) {
-                diag("目录监听已登记，跳过重复注册: $path")
-                return
+            val start = synchronized(lifecycleLock) {
+                if (stopped || !subscriptionJob.isActive) return
+                val path = dir.absolutePath
+                if (myDirs.containsKey(path)) {
+                    diag("目录监听已登记，跳过重复注册: $path")
+                    return
+                }
+                synchronized(dirLock) {
+                    if (dirWatches.size >= MAX_WATCHED_DIRS && !dirWatches.containsKey(path)) {
+                        FileLogger.w(TAG, "监听目录数达上限 $MAX_WATCHED_DIRS，停止扩展: $path")
+                        return
+                    }
+                    // 新出现目录的存量子项只能在 startWatching 后补报，初始注册不补报。
+                    val onReady: (() -> Unit)? = if (reportNew) {
+                        { scope.launch { reportExistingChildren(dir) } }
+                    } else null
+                    diag("注册目录监听: $path reportNew=$reportNew")
+                    val watch = dirWatches.computeIfAbsent(path) { DirWatch(dir) }
+                    myDirs[path] = watch
+                    watch.subscribe(this, onReady)
+                }
             }
-            if (dirWatches.size >= MAX_WATCHED_DIRS && !dirWatches.containsKey(path)) {
-                myDirs.remove(path)
-                FileLogger.w(TAG, "监听目录数达上限 $MAX_WATCHED_DIRS，停止扩展: $path")
-                return
-            }
-            // 新出现的目录在 watch 生效前，其内条目没有任何 watcher 在场、inotify 不会汇报。
-            // 补报该目录的存量直接子项来覆盖这段空洞；之后的新增仍由 inotify 汇报。初始注册不补报，
-            // 否则订阅建立时会把整棵工作区当作新增全量上报。
-            val onReady: (() -> Unit)? = if (reportNew) {
-                { ioScope.launch { reportExistingChildren(dir) } }
-            } else null
-            diag("注册目录监听: $path reportNew=$reportNew")
-            dirWatches.computeIfAbsent(path) { DirWatch(dir) }.subscribe(this, onReady)
+            start?.start()
         }
 
         /** 挂载监听后补扫子项，覆盖首次扫描与 startWatching 之间新建的目录。 */
         private fun reportExistingChildren(dir: File) {
+            subscriptionJob.ensureActive()
             val children = dir.listFiles() ?: return
             diag("补报新目录子项: ${dir.absolutePath} 数量=${children.size}")
             for (child in children) {
+                subscriptionJob.ensureActive()
                 events.trySend(RawEvent(child.absolutePath, ChangeKind.CREATED))
                 if (recursive && child.isDirectory) registerTree(child, reportNew = true)
             }
         }
 
-        fun onWatchInvalidated(path: String) {
-            if (!myDirs.remove(path)) return
-            FileLogger.w(TAG, "目录监听失效，准备重新挂载: $path")
-            val dir = File(path)
-            if (dir.isDirectory) {
-                registerTree(dir, reportNew = true)
-            } else if (path == rootDir.absolutePath) {
-                awaitRoot()
+        fun onWatchInvalidated(watch: DirWatch) {
+            val path = watch.path
+            synchronized(lifecycleLock) {
+                if (stopped || !subscriptionJob.isActive || myDirs[path] !== watch) return
+                myDirs.remove(path)
+            }
+            scope.launch {
+                FileLogger.w(TAG, "目录监听失效，准备重新挂载: $path")
+                val dir = File(path)
+                if (dir.isDirectory) {
+                    registerTree(dir, reportNew = true)
+                } else if (path == rootDir.absolutePath) {
+                    awaitRoot()
+                }
             }
         }
 
         fun onEvent(watch: DirWatch, hostPath: String, kind: ChangeKind) {
-            events.trySend(RawEvent(hostPath, kind))
+            synchronized(lifecycleLock) {
+                if (stopped || !subscriptionJob.isActive || myDirs[watch.path] !== watch) return
+                events.trySend(RawEvent(hostPath, kind))
+            }
             // 递归订阅：新出现的目录要补挂（回调在主线程，文件系统检查切到 IO）。
             if (recursive && kind == ChangeKind.CREATED) {
-                ioScope.launch {
+                scope.launch {
                     val child = File(hostPath)
                     if (child.isDirectory) registerTree(child, reportNew = true)
                 }
@@ -347,36 +601,43 @@ class FileChangeHub @Inject constructor(
          * 递归快照能发现 inotify 漏报的深层改动与「整棵子树被移动/替换」。
          */
         private fun startPolling() {
-            if (!fallbackPoll || pollJob != null) return
-            pollJob = ioScope.launch {
-                var last = snapshotOfScope()
-                while (isActive) {
-                    delay(POLL_INTERVAL_MS)
-                    val now = snapshotOfScope()
-                    val diff = diffSnapshot(last, now)
-                    last = now
-                    for ((rel, kind) in diff) {
-                        val hostPath =
-                            if (rel.isEmpty()) rootDir.absolutePath else File(rootDir, rel).absolutePath
-                        events.trySend(RawEvent(hostPath, kind))
-                        if (recursive && kind == ChangeKind.CREATED) {
-                            val child = File(hostPath)
-                            if (child.isDirectory) registerTree(child, reportNew = true)
+            val job = synchronized(lifecycleLock) {
+                if (stopped || !subscriptionJob.isActive || !fallbackPoll || pollJob != null) return
+                scope.launch(start = CoroutineStart.LAZY) {
+                    var last = snapshotOfScope()
+                    while (isActive) {
+                        delay(POLL_INTERVAL_MS)
+                        val now = snapshotOfScope()
+                        val diff = diffSnapshot(last, now)
+                        last = now
+                        for ((rel, kind) in diff) {
+                            subscriptionJob.ensureActive()
+                            val hostPath =
+                                if (rel.isEmpty()) rootDir.absolutePath else File(rootDir, rel).absolutePath
+                            events.trySend(RawEvent(hostPath, kind))
+                            if (recursive && kind == ChangeKind.CREATED) {
+                                val child = File(hostPath)
+                                if (child.isDirectory) registerTree(child, reportNew = true)
+                            }
                         }
                     }
-                }
+                }.also { pollJob = it }
             }
+            job.start()
         }
 
         /** 订阅范围快照：键为相对订阅根的路径（根自身为空串）；剪枝目录不进入。 */
         private fun snapshotOfScope(): Map<String, String> {
+            subscriptionJob.ensureActive()
             val out = HashMap<String, String>()
             if (!rootDir.isDirectory) return out
             var count = 0
 
             fun walk(dir: File, rel: String) {
+                subscriptionJob.ensureActive()
                 val children = dir.listFiles() ?: return
                 for (child in children) {
+                    subscriptionJob.ensureActive()
                     if (count >= MAX_SNAPSHOT_ENTRIES) return
                     val childRel = if (rel.isEmpty()) child.name else "$rel/${child.name}"
                     count++
@@ -401,7 +662,26 @@ class FileChangeHub @Inject constructor(
             return if (rel.isEmpty()) base else "$base/$rel"
         }
 
+        /**
+         * 合并原始事件并成批投递到 [batchesChannel]。
+         *
+         * 收尾时 [stop] 会关闭两个通道，本循环可能因此收到通道关闭异常。本循环位于
+         * `scope.launch { mergeLoop() }` 中，该类异常若逃逸会冒到 `Thread.uncaughtExceptionHandler`
+         * 弹出崩溃页，故在此按正常结束处理：丢一批事件无碍，事件由快照轮询 / 后续事件补回。
+         */
         private suspend fun mergeLoop() {
+            try {
+                mergeLoopOrThrow()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ClosedSendChannelException) {
+                FileLogger.d(TAG, "订阅收尾时批次通道已关闭，合并循环退出: ${rootDir.absolutePath}")
+            } catch (e: ClosedReceiveChannelException) {
+                FileLogger.d(TAG, "订阅收尾时事件通道已关闭，合并循环退出: ${rootDir.absolutePath}")
+            }
+        }
+
+        private suspend fun mergeLoopOrThrow() {
             while (true) {
                 val first = events.receive()
                 val merged = LinkedHashMap<String, ChangeKind>()
@@ -440,82 +720,97 @@ class FileChangeHub @Inject constructor(
 
     /** 一个宿主目录的观察器，按订阅引用计数启停（多个订阅共享同一个）。 */
     private inner class DirWatch(private val dir: File) {
-        private val path = dir.absolutePath
-        private val subscribers: MutableSet<Subscription> =
-            Collections.newSetFromMap(ConcurrentHashMap<Subscription, Boolean>())
-        private val lock = Any()
-
+        val path = dir.absolutePath
+        private val subscribers = HashSet<Subscription>()
+        private val pendingReady = HashMap<Subscription, () -> Unit>()
         private var observer: FileObserver? = null
+        private var startJob: Job? = null
 
-        fun subscribe(sub: Subscription, onReady: (() -> Unit)? = null) {
-            val firstSubscriber = synchronized(lock) {
-                val first = subscribers.isEmpty()
-                subscribers.add(sub)
-                first
-            }
-            // watch 已生效时立即回调；否则排到主线程 startObserver 之后，保证 onReady 晚于 startWatching。
-            if (firstSubscriber) startObserver(onReady) else mainScope.launch { onReady?.invoke() }
-        }
-
-        fun unsubscribe(sub: Subscription) {
-            val empty = synchronized(lock) {
-                subscribers.remove(sub)
-                subscribers.isEmpty()
-            }
-            if (empty) {
-                stopObserver()
-                dirWatches.remove(path, this)
-            }
-        }
-
-        private fun startObserver(onReady: (() -> Unit)? = null) {
-            mainScope.launch {
-                if (observer != null) {
-                    onReady?.invoke()
-                    return@launch
-                }
-                @Suppress("DEPRECATION")
-                val created = object : FileObserver(path, MASK) {
-                    override fun onEvent(event: Int, child: String?) {
-                        diag("FileObserver.onEvent path=$path event=0x${Integer.toHexString(event)} child=$child")
-                        if (event and IN_IGNORED != 0) {
-                            invalidate(this)
-                            return
+        fun subscribe(sub: Subscription, onReady: (() -> Unit)? = null): Job? {
+            subscribers.add(sub)
+            if (onReady != null) pendingReady[sub] = onReady
+            if (observer != null && pendingReady.isEmpty()) return null
+            startJob?.let { return it }
+            val previousStop = pendingStops[path]
+            return mainScope.launch(start = CoroutineStart.LAZY) {
+                // 同一路径可能复用 inotify 句柄，必须等旧观察器停完后再启动替代实例。
+                previousStop?.join()
+                val ready = synchronized(dirLock) {
+                    if (dirWatches[path] !== this@DirWatch || subscribers.isEmpty()) return@launch
+                    if (observer == null) {
+                        @Suppress("DEPRECATION")
+                        val created = object : FileObserver(path, MASK) {
+                            override fun onEvent(event: Int, child: String?) {
+                                diag("FileObserver.onEvent path=$path event=0x${Integer.toHexString(event)} child=$child")
+                                if (event and IN_IGNORED != 0) {
+                                    invalidate(this)
+                                    return
+                                }
+                                val name = child ?: return
+                                val kind = kindOf(event) ?: return
+                                dispatch(this, name, kind)
+                            }
                         }
-                        val name = child ?: return
-                        val kind = kindOf(event) ?: return
-                        dispatch(name, kind)
+                        observer = created
+                        created.startWatching()
+                        diag("startWatching path=$path")
                     }
+                    startJob = null
+                    pendingReady.toMap().also { pendingReady.clear() }
                 }
-                created.startWatching()
-                observer = created
-                diag("startWatching path=$path")
-                // 必须在 startWatching 之后：此刻起 inotify 能捕获新增，补报只负责更早的存量，二者无缝衔接。
-                onReady?.invoke()
-            }
+                // 补报必须晚于 startWatching，且不能持有 dirLock 向订阅回调。
+                for ((sub, onReady) in ready) {
+                    val active = synchronized(dirLock) {
+                        dirWatches[path] === this@DirWatch && sub in subscribers
+                    }
+                    if (active) onReady()
+                }
+            }.also { startJob = it }
+        }
+
+        fun unsubscribe(sub: Subscription): Job? {
+            subscribers.remove(sub)
+            pendingReady.remove(sub)
+            if (subscribers.isNotEmpty()) return null
+            startJob?.cancel()
+            startJob = null
+            dirWatches.remove(path, this)
+            val current = observer ?: return null
+            observer = null
+            val previousStop = pendingStops[path]
+            return mainScope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    previousStop?.join()
+                    runCatching { current.stopWatching() }
+                } finally {
+                    val job = currentCoroutineContext()[Job]
+                    synchronized(dirLock) { pendingStops.remove(path, job) }
+                }
+            }.also { pendingStops[path] = it }
         }
 
         private fun invalidate(current: FileObserver) {
-            if (observer !== current) return
-            observer = null
-            dirWatches.remove(path, this)
-            val affected = synchronized(lock) {
+            val affected = synchronized(dirLock) {
+                if (observer !== current || dirWatches[path] !== this) return
+                observer = null
+                startJob?.cancel()
+                startJob = null
+                pendingReady.clear()
+                dirWatches.remove(path, this)
                 subscribers.toList().also { subscribers.clear() }
             }
             FileLogger.w(TAG, "目录观察器被系统移除: $path，订阅数=${affected.size}")
-            for (sub in affected) sub.onWatchInvalidated(path)
+            for (sub in affected) sub.onWatchInvalidated(this)
         }
 
-        private fun stopObserver() {
-            val current = observer ?: return
-            observer = null
-            mainScope.launch { runCatching { current.stopWatching() } }
-        }
-
-        private fun dispatch(name: String, kind: ChangeKind) {
+        private fun dispatch(current: FileObserver, name: String, kind: ChangeKind) {
+            val targets = synchronized(dirLock) {
+                if (observer !== current || dirWatches[path] !== this) return
+                subscribers.toList()
+            }
             val hostPath = File(dir, name).absolutePath
-            diag("dispatch hostPath=$hostPath kind=$kind subscribers=${subscribers.size}")
-            for (sub in subscribers) sub.onEvent(this, hostPath, kind)
+            diag("dispatch hostPath=$hostPath kind=$kind subscribers=${targets.size}")
+            for (sub in targets) sub.onEvent(this, hostPath, kind)
         }
 
         private fun kindOf(event: Int): ChangeKind? = when {

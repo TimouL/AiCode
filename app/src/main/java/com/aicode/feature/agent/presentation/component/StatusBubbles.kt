@@ -27,11 +27,17 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.selection.LocalTextSelectionColors
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.text.selection.TextSelectionColors
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -44,13 +50,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.stringResource
@@ -96,7 +104,7 @@ private const val RIPPLE_PEAK_ALPHA = 0.5f
  * 画出一条色带方块。高光默认白色（Claude Code / 主流 shimmer 的做法）；浅色主题下白色会在
  * 文字像素上把字朝背景提亮，形成一道掠过的光泽，而不是盖上一层灰。
  *
- * 性能：进度在 [drawWithContent] 的绘制阶段读取（`by` 委托在 lambda 内取值），只重绘、不重组。
+ * 渐变缓存在 [drawWithCache] 中，进度只在绘制阶段读取，避免逐帧重建 brush 或重组。
  */
 @Composable
 internal fun Modifier.rippleHighlight(
@@ -104,6 +112,7 @@ internal fun Modifier.rippleHighlight(
     bandRatio: Float = RIPPLE_BAND_RATIO,
     periodMs: Int = RIPPLE_PERIOD_MS
 ): Modifier {
+    if (!chatAnimationsEnabled()) return this
     val transition = rememberInfiniteTransition(label = "ripple-highlight")
     val progress by transition.animateFloat(
         initialValue = 0f,
@@ -114,26 +123,34 @@ internal fun Modifier.rippleHighlight(
         ),
         label = "ripple-progress"
     )
-    return drawWithContent {
-        drawContent()
+    return drawWithCache {
         val band = size.width * bandRatio
-        // 起点在左侧完全移出、终点在右侧完全移出，两端各留一个带的余量做「停顿感」
-        val center = -band + progress * (size.width + 2 * band)
-        drawRect(
-            brush = Brush.linearGradient(
-                // 五档渐变：两端全透明、中间一个软峰，扫过时是「亮一下」而不是一条硬边色带
-                colors = listOf(
-                    Color.Transparent,
-                    highlight.copy(alpha = RIPPLE_EDGE_ALPHA),
-                    highlight.copy(alpha = RIPPLE_PEAK_ALPHA),
-                    highlight.copy(alpha = RIPPLE_EDGE_ALPHA),
-                    Color.Transparent
-                ),
-                start = Offset(center - band / 2f, 0f),
-                end = Offset(center + band / 2f, 0f)
+        val brush = Brush.linearGradient(
+            colors = listOf(
+                Color.Transparent,
+                highlight.copy(alpha = RIPPLE_EDGE_ALPHA),
+                highlight.copy(alpha = RIPPLE_PEAK_ALPHA),
+                highlight.copy(alpha = RIPPLE_EDGE_ALPHA),
+                Color.Transparent
             ),
-            blendMode = BlendMode.SrcAtop
+            start = Offset(-band / 2f, 0f),
+            end = Offset(band / 2f, 0f)
         )
+        onDrawWithContent {
+            drawContent()
+            // 起点和终点各在内容外留一个带的余量，维持两端的停顿感。
+            val center = -band + progress * (size.width + 2 * band)
+            clipRect {
+                translate(left = center) {
+                    drawRect(
+                        brush = brush,
+                        topLeft = Offset(-band / 2f, 0f),
+                        size = Size(band, size.height),
+                        blendMode = BlendMode.SrcAtop
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -604,7 +621,8 @@ internal fun rememberTypewriterStreamingText(
 @Composable
 internal fun StreamingBubble(
     text: String,
-    cache: MarkdownRenderCache? = null
+    cache: MarkdownRenderCache? = null,
+    streamingCacheKey: String? = null
 ) {
     val renderText = text
     // 与落库助手正文同构：不套容器，直接铺在页面底色上，底部挂「生成中」的点
@@ -613,7 +631,8 @@ internal fun StreamingBubble(
             text = renderText,
             color = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.fillMaxWidth(),
-            cache = cache
+            cache = cache,
+            streamingCacheKey = streamingCacheKey
         )
         Spacer(Modifier.height(Spacing.xs))
         TypingDots(color = MaterialTheme.colorScheme.primary, dotSize = 5.dp)
@@ -650,8 +669,15 @@ private val REASONING_PREVIEW_MARKERS = charArrayOf(' ', '\t', '#', '*', '-', '>
 /** 思考展开窗口的最大高度：超出后在窗口内滚动，不再无限撑高、拖走整页滚动。 */
 private val ReasoningWindowMaxHeight = 300.dp
 
+/** 新建思考窗口的滚动状态，供会话切换时保留各自的滚动位置。 */
+internal fun newReasoningScrollState(): LazyListState = LazyListState()
+
 /**
- * 思考过程折叠行：左对齐、浅色弱化，与正式回复区分。**默认收起**，点这一行随时展开/收起。
+ * 思考过程折叠行：左对齐、浅色弱化，与正式回复区分。默认展开态由 [defaultExpanded] 决定
+ * （「偏好设置 → 思考自动展开」），点这一行随时展开/收起。
+ *
+ * 展开态与其他正文一样可长按选中复制（外层 [SelectionContainer] 统一负责选区）；
+ * 内容仍用懒渲染，超长思考不会因展开而一次性组合全部块。
  *
  * 收起态只占一行：行首思考图标 + 一行内容预览（见 [reasoningPreviewLine]，超宽省略号截断）；
  * 展开态换成完整正文（Markdown 渲染）。两态之间没有「显示尾巴几行」的中间态。
@@ -675,14 +701,19 @@ internal fun ReasoningBubble(
     live: Boolean = false,
     /** 展开态的外部覆盖（宿主持久化，见 [AIAgentViewModel.reasoningExpansionOverrides]）；null = 用内部状态。 */
     expandedOverride: Boolean? = null,
+    /** 没有外部覆盖时的初始展开态，取自「思考自动展开」偏好。 */
+    defaultExpanded: Boolean = false,
     /** 手动展开/收起时回传新状态，由上层持久化。 */
-    onExpandedChange: ((Boolean) -> Unit)? = null
+    onExpandedChange: ((Boolean) -> Unit)? = null,
+    scrollState: LazyListState = rememberLazyListState(),
+    streamingCacheKey: String? = null,
 ) {
-    var localExpanded by remember { mutableStateOf(false) }
+    var localExpanded by remember { mutableStateOf(defaultExpanded) }
     val expanded = expandedOverride ?: localExpanded
     val toggleExpanded: (Boolean) -> Unit = { next ->
         if (onExpandedChange != null) onExpandedChange(next) else localExpanded = next
     }
+    val latestToggleExpanded by rememberUpdatedState(toggleExpanded)
     // 存绝对起始时间戳而非累加
     // 毫秒数，切页返回或气泡滚出视口重挂载后显示的仍是真实时长；起始戳连同已见文本的长度与
     // 指纹一起进 saveable，恢复时文本若不是同一轮的延续（期间已换轮）则重新计时。
@@ -757,22 +788,35 @@ internal fun ReasoningBubble(
                 Spacer(Modifier.height(Spacing.sm))
                 // 展开态用懒渲染（LazyMarkdownSuccess）：超长思考只组合可见块，不再一次性
                 // 组合全部节点把 Compose ChangeList 撑爆（OOM 根因）。高度上限交给内层 LazyColumn 自行滚动。
-                MarkdownContent(
-                    text = renderText,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    cache = cache,
-                    compact = true,
-                    lazyScroll = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = ReasoningWindowMaxHeight)
-                        .nestedScroll(rememberBoundNestedScrollConnection())
-                        .pointerInput(text) {
-                            detectTapGestures(
-                                onDoubleTap = { toggleExpanded(false) }
-                            )
-                        }
-                )
+                // 外层 SelectionContainer 负责长按选区：选中块会被 LazyColumn 钉住不回收，
+                // 复制只包含已组合的可见内容，与聊天正文的选区行为一致。
+                SelectionContainer {
+                    CompositionLocalProvider(
+                        LocalTextSelectionColors provides TextSelectionColors(
+                            handleColor = MaterialTheme.colorScheme.primary,
+                            backgroundColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.32f),
+                        )
+                    ) {
+                        MarkdownContent(
+                            text = renderText,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            cache = cache,
+                            compact = true,
+                            lazyScroll = true,
+                            lazyListState = scrollState,
+                            streamingCacheKey = streamingCacheKey,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = ReasoningWindowMaxHeight)
+                                .nestedScroll(rememberBoundNestedScrollConnection())
+                                .pointerInput(Unit) {
+                                    detectTapGestures(
+                                        onDoubleTap = { latestToggleExpanded(false) }
+                                    )
+                                }
+                        )
+                    }
+                }
             }
         }
     }
@@ -793,7 +837,11 @@ internal fun TypingDots(
     /** 是否单独给读屏播报「正在生成」：嵌在 [AgentBusyIndicator] 里时由外层状态行统一播报。 */
     announce: Boolean = true
 ) {
-    val transition = rememberInfiniteTransition(label = "typing-dots")
+    val transition = if (chatAnimationsEnabled()) {
+        rememberInfiniteTransition(label = "typing-dots")
+    } else {
+        null
+    }
     val label = stringResource(R.string.chat_status_generating)
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -805,7 +853,7 @@ internal fun TypingDots(
             )
     ) {
         repeat(3) { index ->
-            val offsetY by transition.animateFloat(
+            val offsetY by if (transition != null) transition.animateFloat(
                 initialValue = 0f,
                 targetValue = 0f,
                 animationSpec = infiniteRepeatable(
@@ -820,7 +868,7 @@ internal fun TypingDots(
                     initialStartOffset = StartOffset(index * 150)
                 ),
                 label = "dot-$index"
-            )
+            ) else rememberUpdatedState(0f)
             Box(
                 modifier = Modifier
                     .graphicsLayer { translationY = offsetY }

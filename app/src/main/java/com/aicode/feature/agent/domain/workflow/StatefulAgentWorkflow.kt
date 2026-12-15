@@ -8,10 +8,11 @@ import com.aicode.core.util.FileLogger
 import dagger.hilt.android.qualifiers.ApplicationContext
 import com.aicode.feature.agent.data.local.dao.LlmCallRecordDao
 import com.aicode.feature.agent.data.local.entity.LlmCallRecordEntity
-import com.aicode.feature.agent.data.remote.anthropic.AnthropicApi
-import com.aicode.feature.agent.data.remote.gemini.GeminiApi
-import com.aicode.feature.agent.data.remote.openai.OpenAIApi
 import com.aicode.feature.agent.domain.model.AgentContext
+import com.aicode.feature.plugin.runtime.PermissionReviewDecision
+import com.aicode.feature.plugin.runtime.PluginHookDispatcher
+import com.aicode.feature.plugin.runtime.PluginObservationEvents
+import com.aicode.feature.plugin.runtime.ToolDelegation
 import com.aicode.feature.agent.domain.model.AgentImage
 import com.aicode.feature.agent.domain.model.AgentMessage
 import com.aicode.feature.agent.domain.model.AgentMode
@@ -26,9 +27,12 @@ import com.aicode.feature.agent.domain.permission.PermissionChoice
 import com.aicode.feature.agent.domain.permission.PermissionScope
 import com.aicode.feature.agent.domain.permission.ToolPermissionPolicyEngine
 import com.aicode.feature.agent.domain.prompt.SystemPromptProvider
+import com.aicode.feature.agent.domain.model.id
 import com.aicode.feature.agent.domain.provider.AIProvider
 import com.aicode.feature.agent.domain.provider.AIResponse
+import com.aicode.feature.agent.domain.provider.AgentHttpRequestContext
 import com.aicode.feature.agent.domain.provider.AIStreamChunk
+import com.aicode.feature.agent.domain.provider.ThinkingSignatureInvalidException
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.StreamingAgentTool
 import com.aicode.feature.agent.domain.tool.ToolCall
@@ -46,36 +50,35 @@ import com.aicode.feature.agent.presentation.AgentAttachment
 import com.aicode.feature.settings.data.remote.ModelMetadataService
 import com.aicode.feature.settings.data.repository.CompactionModelSettingsRepository
 import com.aicode.feature.settings.data.repository.DefaultModelSettingsRepository
-import com.aicode.feature.settings.data.repository.GeneralSettingsRepository
-import com.aicode.feature.settings.data.repository.ProviderKeyRotator
 import com.aicode.feature.settings.data.repository.TitleModelSettingsRepository
 import com.aicode.feature.settings.domain.model.AIProviderConfig
 import com.aicode.feature.agent.domain.provider.AnthropicAdapter
-import com.aicode.feature.agent.domain.provider.fixedTemperature
 import com.aicode.feature.agent.domain.provider.GeminiAdapter
-import com.aicode.feature.agent.domain.provider.AllKeysFailedException
-import com.aicode.feature.agent.domain.provider.KeySwitchOutcome
-import com.aicode.feature.agent.domain.provider.isKeySwitchFailure
-import com.aicode.feature.agent.domain.provider.OpenAIAdapter
-import com.aicode.feature.settings.domain.model.ProviderType
-import com.aicode.feature.settings.domain.model.ModelContextPolicy
+import com.aicode.feature.agent.domain.provider.ProviderInstanceFactory
 import com.aicode.feature.agent.domain.provider.StreamApiException
 import com.aicode.feature.agent.domain.provider.clampedFrom
 import com.aicode.feature.agent.domain.provider.reasoningPlanFor
 import com.aicode.feature.agent.domain.provider.toReasoningCapability
 import com.aicode.feature.agent.domain.provider.wireSummary
+import com.aicode.feature.plugin.runtime.PluginProviderIds
+import com.aicode.feature.settings.domain.model.ProviderType
+import com.aicode.feature.settings.domain.model.ModelContextPolicy
+import com.aicode.feature.settings.domain.model.ModelMetadata
 import com.aicode.feature.settings.domain.repository.AIProviderRepository
 import com.aicode.feature.workspace.domain.FileAccessProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.onCompletion
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -99,9 +102,7 @@ import javax.inject.Inject
 class StatefulAgentWorkflow @Inject constructor(
     private val toolRegistry: ToolRegistry,
     private val aiProviderRepository: AIProviderRepository,
-    private val openAIApi: OpenAIApi,
-    private val anthropicApi: AnthropicApi,
-    private val geminiApi: GeminiApi,
+    private val providerFactory: ProviderInstanceFactory,
     private val promptProvider: SystemPromptProvider,
     private val permissionManager: ToolPermissionManager,
     private val policyEngine: ToolPermissionPolicyEngine,
@@ -112,15 +113,15 @@ class StatefulAgentWorkflow @Inject constructor(
     private val compactionModelSettingsRepository: CompactionModelSettingsRepository,
     private val titleModelSettingsRepository: TitleModelSettingsRepository,
     private val defaultModelSettingsRepository: DefaultModelSettingsRepository,
-    private val generalSettingsRepository: GeneralSettingsRepository,
     private val sessionUseCase: SessionUseCase,
     private val messagePersistenceUseCase: MessagePersistenceUseCase,
     private val checkpointManager: CheckpointManager,
     private val llmCallRecordDao: LlmCallRecordDao,
-    private val keyRotator: ProviderKeyRotator,
     private val agentNotificationCenter: AgentNotificationCenter,
     private val eventInjector: AgentEventInjector,
     private val fileAccess: FileAccessProvider,
+    private val pluginHookDispatcher: PluginHookDispatcher,
+    private val pluginObservations: PluginObservationEvents,
     @param:ApplicationContext private val appContext: Context
 ) : AgentWorkflow {
 
@@ -129,6 +130,8 @@ class StatefulAgentWorkflow @Inject constructor(
         const val LIVE_TAIL_CHARS = 4_000
         const val PROGRESS_INTERVAL_MS = 250L
         const val USER_REJECTED_CODE = "USER_REJECTED"
+        const val PLUGIN_HOOK_DENIED = "PLUGIN_HOOK_DENIED"
+        const val PLUGIN_REVIEW_DENIED = "PLUGIN_REVIEW_DENIED"
         const val TITLE_GENERATOR_FILE = "agent/title-generator.md"
         const val TITLE_MAX_CHARS = 50
         const val COMMIT_GENERATOR_FILE = "agent/commit-generator.md"
@@ -197,6 +200,16 @@ class StatefulAgentWorkflow @Inject constructor(
         val images: List<AgentImage> = emptyList()
     )
 
+    private data class LlmCallResult(
+        val state: AgentSessionState,
+        val baselineEstimate: Int,
+        val baselineUsage: Int,
+        val compactionAttemptFailed: Boolean,
+        val overflowRecoveryAttempted: Boolean,
+        val toolCalls: Int,
+        val nextAction: AgentAction
+    )
+
     /** 批量工具执行结果：携带 toolCall 元信息，供最后按原始顺序组装 ToolResultMessage。 */
     data class ToolBatchResult(
         val id: String,
@@ -221,10 +234,35 @@ class StatefulAgentWorkflow @Inject constructor(
 
     private suspend fun getEffectiveProvider(sessionId: String?): AIProvider {
         val config = resolveProviderConfig(sessionId)
-            ?: throw IllegalStateException("尚未配置 AI 供应商，请到设置中添加并选择一个")
+            ?: throw IllegalStateException("当前会话未配置模型，请先选择一个模型")
         if (!config.hasUsableApiKey) throw IllegalStateException("「${config.name}」未填写 API Key")
         if (config.effectiveModel.isBlank()) throw IllegalStateException("「${config.name}」未选择模型")
         return createStandaloneProvider(config, sessionId)
+    }
+
+    private suspend fun getEffectiveProvider(context: AgentContext): AIProvider =
+        createStandaloneProvider(resolveProviderConfig(context), context.sessionId)
+
+    private suspend fun resolveProviderConfig(context: AgentContext): AIProviderConfig {
+        val turn = context.turn
+        val config = if (turn?.providerId.isNullOrBlank()) {
+            resolveProviderConfig(context.sessionId)
+        } else {
+            val selected = findProviderConfig(turn.providerId!!)
+            selected?.takeIf { it.isEnabled && it.hasUsableApiKey }
+                ?.copy(selectedModel = turn.model?.takeIf { it.isNotBlank() } ?: selected.effectiveModel)
+        } ?: throw IllegalStateException("当前会话未配置模型，请先选择一个模型")
+        if (config.effectiveModel.isBlank()) throw IllegalStateException("「${config.name}」未选择模型")
+        return config
+    }
+
+    override suspend fun estimateContextUsage(context: AgentContext, tools: List<AgentTool>): ContextUsageEstimate {
+        val config = resolveProviderConfig(context)
+        val metadata = modelMetadataService.resolve(config.id, config.type, config.effectiveModel)
+        val systemPrompt = runInterruptible(Dispatchers.IO) { promptProvider.build(context) }
+        val tokens = withContext(Dispatchers.Default) { ContextTokenEstimator.estimate(systemPrompt, context.history, tools) }
+        val usage = AgentEvent.ContextUsage(tokens, ModelContextPolicy.effectiveInputBudget(metadata), estimated = true)
+        return ContextUsageEstimate(config.id, config.effectiveModel, usage)
     }
 
     /**
@@ -237,7 +275,10 @@ class StatefulAgentWorkflow @Inject constructor(
             val boundProviderId = session?.providerId
             val boundModel = session?.model
             if (!boundProviderId.isNullOrBlank()) {
-                val config = aiProviderRepository.getProviderById(boundProviderId)
+                val config = findProviderConfig(boundProviderId)
+                if (config == null && PluginProviderIds.isPluginId(boundProviderId)) {
+                    throw IllegalStateException("插件提供商已被删除，或提供它的插件已停用/卸载，请重新选择模型")
+                }
                 if (config != null && config.isEnabled && config.hasUsableApiKey) {
                     // 绑定的模型可能已被移出该 provider 的模型列表，此时绑定失效、继续往下回退默认模型
                     if (boundModel.isNullOrBlank()) return config
@@ -249,7 +290,10 @@ class StatefulAgentWorkflow @Inject constructor(
         val defaultProviderId = defaultModelSettingsRepository.getDefaultProviderId()
         val defaultModel = defaultModelSettingsRepository.getDefaultModel()
         if (defaultProviderId.isNotBlank() && defaultModel.isNotBlank()) {
-            val config = aiProviderRepository.getProviderById(defaultProviderId)
+            val config = findProviderConfig(defaultProviderId)
+            if (config == null && PluginProviderIds.isPluginId(defaultProviderId)) {
+                throw IllegalStateException("默认插件提供商已被删除，或提供它的插件已停用/卸载，请重新选择模型")
+            }
             if (config != null && config.isEnabled && config.hasUsableApiKey && defaultModel in config.models) {
                 return config.copy(selectedModel = defaultModel)
             }
@@ -259,7 +303,7 @@ class StatefulAgentWorkflow @Inject constructor(
 
     override suspend fun compactSession(sessionId: String, onEvent: suspend (AgentEvent) -> Unit): Boolean {
         val config = resolveProviderConfig(sessionId)
-            ?: throw IllegalStateException("尚未配置 AI 供应商，请到设置中添加并选择一个")
+            ?: throw IllegalStateException("当前会话未配置模型，请先选择一个模型")
         if (!config.hasUsableApiKey) throw IllegalStateException("「${config.name}」未填写 API Key")
         if (config.effectiveModel.isBlank()) throw IllegalStateException("「${config.name}」未选择模型")
         val provider = createStandaloneProvider(config, sessionId)
@@ -272,64 +316,16 @@ class StatefulAgentWorkflow @Inject constructor(
         return result.compacted
     }
 
+    /** 插件提供商注册后就是普通提供商记录，直接查仓库即可。 */
+    private suspend fun findProviderConfig(id: String): AIProviderConfig? =
+        aiProviderRepository.getProviderById(id)
+
     /**
      * 根据 [config] 创建一个全新的、独立的 [AIProvider] 实例。
-     * 用于上下文压缩等独立请求场景，完全不占用或修改主对话所用的 Provider 单例。
-     * 同时把提供商级 LLM 缓存开关（Anthropic 断点 / OpenAI cache key）应用到实例。
+     * [scopeId] 用于 Key 粘性与 AI 日志：主会话传会话 id，压缩等旁路请求沿用调用方作用域。
      */
-    private suspend fun createStandaloneProvider(config: AIProviderConfig, sessionId: String?): AIProvider {
-        val provider: AIProvider = when (config.type) {
-            ProviderType.ANTHROPIC -> AnthropicAdapter(anthropicApi).also {
-                it.cacheBreakpointsEnabled = config.anthropicCacheBreakpoints
-            }
-            ProviderType.GEMINI -> GeminiAdapter(geminiApi)
-            else -> OpenAIAdapter(openAIApi).also {
-                it.chatCacheKeyEnabled = config.openaiChatCacheKey
-            }
-        }
-        // 多 Key 模式下由轮换器决定本次用哪个 Key（会话内粘住，Key 不可用时切下一个并重发）。
-        val activeKeys = config.effectiveApiKeys
-        provider.apiKey = keyRotator.activeKey(config, sessionId)
-            ?: throw IllegalStateException("「${config.name}」的 Key 均在冷却中，请稍后重试")
-        // 只有真正的多 Key 才需要自动切换：单 Key 冷却后没有可切换目标，只会把用户锁死一段时间。
-        val keySwitcher: (suspend (Throwable, String, Set<String>) -> KeySwitchOutcome?)? =
-            if (activeKeys.size > 1) {
-                { error, failedKey, triedKeys ->
-                    if (!error.isKeySwitchFailure(config.effectiveKeySwitchStatusCodes)) {
-                        null
-                    } else {
-                        val switched = keyRotator.reportFailure(config.id, sessionId, failedKey, triedKeys)
-                        if (switched == null) {
-                            throw AllKeysFailedException(
-                                "「${config.name}」的 ${activeKeys.size} 个 Key 均失败：${error.message ?: error.javaClass.simpleName}",
-                                error
-                            )
-                        }
-                        KeySwitchOutcome(switched.newKey, switched.newIndex, switched.total)
-                    }
-                }
-            } else {
-                null
-            }
-        provider.keySwitcher = keySwitcher
-        provider.baseUrl = config.baseUrl
-        provider.model = config.effectiveModel
-        provider.useFullUrl = config.useFullUrl
-        provider.useResponseApi = config.useResponseApi
-        provider.providerId = config.id
-        provider.logSessionId = sessionId
-        provider.customHeaders = config.customHeaders
-        val metadata = modelMetadataService.resolve(config.id, config.type, config.effectiveModel)
-        // 模型元数据的输出上限（models.dev limit.output）：不传时 Anthropic 会把输出卡在 adapter 兜底值上。
-        provider.maxOutputTokens = metadata.outputTokens
-        provider.reasoningCapability = metadata.toReasoningCapability()
-        // 元数据说不接受自定义温度就不发该字段（kimi-k3、gpt-5 系带了直接 400）；允许的只发官方固定值。
-        provider.temperature = if (metadata.supportsCustomTemperature) fixedTemperature(config.effectiveModel) else null
-        provider.firstByteTimeoutMs = generalSettingsRepository.firstByteTimeoutMs()
-        provider.streamIdleTimeoutMs = generalSettingsRepository.streamIdleTimeoutMs()
-        provider.maxNetworkRetries = generalSettingsRepository.maxNetworkRetries()
-        return provider
-    }
+    private suspend fun createStandaloneProvider(config: AIProviderConfig, scopeId: String?): AIProvider =
+        providerFactory.create(config, scopeId)
 
     /** 核心 Reducer，接收旧状态与 Action，返回新状态以及触发的副作用列表 (纯函数) */
     private fun reduce(
@@ -492,7 +488,32 @@ class StatefulAgentWorkflow @Inject constructor(
         userRequest: String,
         context: AgentContext,
         tools: List<AgentTool>
-    ): Flow<AgentEvent> = channelFlow {
+    ): Flow<AgentEvent> {
+        val hookSessionId = context.sessionId
+        var hookRunId = ""
+        var hookStarted = false
+        var hookCompleted = false
+        var hookTerminalError = false
+        var runProvider: AIProvider? = null
+        var hookErrorCode: String? = null
+        var hookToolCalls = 0
+        var hookMode = context.mode.name
+        val hookScope = if (context.agentDefinition != null) "subagent" else "main"
+        val hookAgentName = context.agentDefinition?.name
+
+        return channelFlow {
+            val delegations = mutableMapOf<String, ToolDelegation>()
+            if (hookSessionId != null) {
+                hookRunId = UUID.randomUUID().toString()
+                hookStarted = true
+                pluginHookDispatcher.dispatchRunStarted(
+                    sessionId = hookSessionId,
+                    runId = hookRunId,
+                    mode = hookMode,
+                    scope = hookScope,
+                    agentName = hookAgentName
+                )
+            }
         var currentContext = context
         var state = AgentSessionState()
         var currentTools = tools
@@ -513,7 +534,7 @@ class StatefulAgentWorkflow @Inject constructor(
         // 否则远程模式下每次会话首次发消息都会在主线程做多次文件/网络往返。
         val promptStartedNs = System.nanoTime()
         FileLogger.memoryCheckpoint(TAG, "prompt.start", details = "operation=$promptStartedNs")
-        val systemPrompt = withContext(Dispatchers.IO) { promptProvider.build(currentContext) }
+        val systemPrompt = runInterruptible(Dispatchers.IO) { promptProvider.build(currentContext) }
         FileLogger.memoryCheckpoint(
             TAG,
             "prompt.ready",
@@ -522,7 +543,8 @@ class StatefulAgentWorkflow @Inject constructor(
         )
         val providerStartedNs = System.nanoTime()
         FileLogger.memoryCheckpoint(TAG, "provider.start", details = "operation=$providerStartedNs")
-        val aiProvider = getEffectiveProvider(currentContext.sessionId)
+        val aiProvider = getEffectiveProvider(currentContext)
+        runProvider = aiProvider
         FileLogger.memoryCheckpoint(
             TAG,
             "provider.ready",
@@ -538,10 +560,6 @@ class StatefulAgentWorkflow @Inject constructor(
         }, aiProvider.model)
         // 思考能力随模型走：每次请求刷新，切模型后档位集合立即变化（resolver 用它判断能否关闭与降级目标）。
         aiProvider.reasoningCapability = metadata.toReasoningCapability()
-        val inputBudget = ModelContextPolicy.effectiveInputBudget(metadata)
-        if (aiProvider is AnthropicAdapter) {
-            aiProvider.maxOutputTokens = ModelContextPolicy.outputReserveTokens(metadata)
-        }
         val lastAssistantIndex = currentContext.history.indexOfLast { it is AgentMessage.AssistantMessage && it.inputTokens > 0 }
         var baselineEstimate = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
             ContextTokenEstimator.estimate(systemPrompt,
@@ -560,201 +578,111 @@ class StatefulAgentWorkflow @Inject constructor(
             for (effect in effects) {
                 when (effect) {
                     is AgentSideEffect.PersistUser -> {
-                        currentContext.sessionId?.let { sessionId ->
-                            messagePersistenceUseCase.persist(sessionId, com.aicode.feature.agent.presentation.MessageRole.USER,
-                                effect.message.content, id = effect.message.id)
-                            messagePersistenceUseCase.invalidateHistory(sessionId)
+                        if (currentContext.turn != null) {
+                            currentContext.turn.persistence.persistUserContinuation(effect.message)
+                        } else {
+                            currentContext.sessionId?.let { sessionId ->
+                                messagePersistenceUseCase.persist(sessionId, com.aicode.feature.agent.presentation.MessageRole.USER,
+                                    effect.message.content, id = effect.message.id)
+                                messagePersistenceUseCase.invalidateHistory(sessionId)
+                            }
                         }
                     }
                     is AgentSideEffect.CallLlm -> {
-                        val providerInUse = aiProvider
-                        // 压缩轮：若配置了压缩专用模型，使用独立压缩模型压缩
-                        val compactionProvider = resolveCompactionFallbackProvider(currentContext.sessionId) ?: providerInUse
-                        var compactedMessages = state.messages
-                        if (!compactionAttemptFailed) {
-                            val estimate = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                                ContextTokenEstimator.estimate(systemPrompt, state.messages, currentTools)
-                            }
-                            val predictedInput = ContextTokenEstimator.calibrated(estimate, baselineEstimate, baselineUsage)
-                            val compaction = contextCompactor.compactIfNeeded(state.messages, compactionProvider, context.sessionId,
-                                windowProvider = aiProvider, systemPrompt = systemPrompt, tools = currentTools,
-                                currentInputTokens = predictedInput) { event ->
-                                if (event is AgentEvent.CompactionFailed) compactionAttemptFailed = true
-                                send(event)
-                            }
-                            compactedMessages = compaction.messages
-                            if (compaction.compacted) {
-                                state = state.copy(messages = compaction.messages)
-                                baselineUsage = 0
-                                baselineEstimate = 0
-                            }
-                        }
-                        val requestEstimate = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                            ContextTokenEstimator.estimate(systemPrompt, compactedMessages, currentTools)
-                        }
-                        val predictedInput = ContextTokenEstimator.calibrated(requestEstimate, baselineEstimate, baselineUsage)
-                        send(AgentEvent.ContextUsage(predictedInput, inputBudget, true))
-                        if (predictedInput >= inputBudget) {
-                            actionQueue.addLast(AgentAction.LlmError("", "input_budget_exceeded"))
-                            continue
-                        }
-
-                        // 调用统计埋点：记录请求发出/首字/结束时刻与 usage，失败与取消同样留痕。
-                        val callStartElapsed = SystemClock.elapsedRealtime()
-                        val callStartWall = System.currentTimeMillis()
-                        val callKind = "chat"
-                        var callError: String? = null
-                        var callCompleted = false
-                        val stream = StreamAccumulator(callStartElapsed) { send(it) }
-
-                        try {
-                            // 发送前按实际模型的视觉能力处理图片（同 execute 路径）。
-                            val supportsVision = activeModelSupportsVision(currentContext.sessionId)
-                            val messagesToSend = sanitizeImagesForModel(compactedMessages, supportsVision)
-                            providerInUse.completeStream(systemPrompt, messagesToSend, currentTools, currentContext.reasoningEffort)
-                                .collect { stream.onChunk(it) }
-                            // 节流窗口内可能还压着最新累积文本：补发，保证 UI 尾巴拿到完整文本再交接落库。
-                            stream.flush()
-                            val aiResponse = stream.finalResponse ?: AIResponse(content = stream.text.toString())
-                            // 模型直出图片（Gemini 图像模型）不随流式增量到达，整块在 Final 里：
-                            // 先把 base64 落盘到 ~/.aicode/generated-images/ 并构造 UI 附件（只存路径不存 base64），
-                            // 再随 LlmResponse 把带 path 的 images 交 reduce 挂上 AssistantMessage 供下一回放。
-                            val (persistedImages, attachments) =
-                                if (aiResponse.images.isNotEmpty()) persistModelImages(aiResponse.images) else emptyList<AgentImage>() to emptyList()
-                            callCompleted = true
-                            // 将本轮 reasoning 附加到 AIResponse，以便 reduce 时存入 AssistantMessage 并在下一轮回传
-                            if (aiResponse.stopReason == "model_context_window_exceeded" && !overflowRecoveryAttempted) {
-                                overflowRecoveryAttempted = true
-                                val recovery = contextCompactor.compactIfNeeded(state.messages, compactionProvider,
-                                    currentContext.sessionId, force = true, windowProvider = aiProvider,
-                                    systemPrompt = systemPrompt, tools = currentTools, currentInputTokens = predictedInput) { send(it) }
-                                if (recovery.compacted) {
-                                    state = state.copy(messages = recovery.messages)
-                                    baselineUsage = 0
-                                    baselineEstimate = 0
-                                    actionQueue.addLast(AgentAction.InitRequest(recovery.messages))
-                                    continue
-                                }
-                            }
-                            baselineEstimate = requestEstimate
-                            baselineUsage = aiResponse.inputTokens
-                            send(AgentEvent.ContextUsage(
-                                if (baselineUsage > 0) baselineUsage else requestEstimate, inputBudget, baselineUsage <= 0
-                            ))
-                            val responseMessageId = UUID.randomUUID().toString()
-                            val responseWithReasoning = if (stream.reasoning.isNotEmpty()) {
-                                aiResponse.copy(reasoning = stream.reasoning.toString())
-                            } else aiResponse
-
-                            if (aiResponse.content.isNotBlank() || aiResponse.toolCalls.isNotEmpty() || attachments.isNotEmpty()) {
-                                val persisted = kotlinx.coroutines.CompletableDeferred<Unit>()
-                                send(
-                                    AgentEvent.AssistantText(
-                                        aiResponse.content,
-                                        aiResponse.toolCalls,
-                                        stream.reasoning.toString(),
-                                        aiResponse.signature ?: "",
-                                        aiResponse.inputTokens,
-                                        aiResponse.outputTokens,
-                                        aiResponse.cachedInputTokens,
-                                        aiResponse.thinkingBlocksJson ?: "",
-                                        attachments = attachments,
-                                        messageId = responseMessageId,
-                                        persisted = persisted
-                                    )
-                                )
-                                persisted.await()
-                            }
-                            actionQueue.addLast(
-                                AgentAction.LlmResponse(
-                                    if (persistedImages.isNotEmpty()) responseWithReasoning.copy(images = persistedImages)
-                                    else responseWithReasoning,
-                                    messageId = responseMessageId
-                                )
-                            )
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            if (!overflowRecoveryAttempted && stream.text.isEmpty() && stream.reasoning.isEmpty() && isContextOverflow(e)) {
-                                overflowRecoveryAttempted = true
-                                val recovery = contextCompactor.compactIfNeeded(state.messages, compactionProvider,
-                                    currentContext.sessionId, force = true, windowProvider = aiProvider,
-                                    systemPrompt = systemPrompt, tools = currentTools, currentInputTokens = predictedInput) { send(it) }
-                                if (recovery.compacted) {
-                                    state = state.copy(messages = recovery.messages)
-                                    baselineUsage = 0
-                                    baselineEstimate = 0
-                                    actionQueue.addLast(AgentAction.InitRequest(recovery.messages))
-                                    callError = e.message
-                                    continue
-                                }
-                            }
-                            val partial = stream.text.toString()
-                            val reasoning = stream.reasoning.toString()
-                            // 流式被中断时也要落库已收到的思考：否则下方 finally 会清空流式思考气泡，
-                            // 而落库的接力消息又没产生，表现为「思考显示后凭空消失且无报错」。
-                            // 有正文或有思考其一即落库；两者皆空则不写空消息。
-                            if (partial.isNotEmpty() || reasoning.isNotBlank()) {
-                                send(AgentEvent.AssistantText(partial, emptyList(), reasoning))
-                            }
-                            // 多 Key 的自动切换与重发已在 adapter 内完成（见 AIProvider.keySwitcher）；
-                            // 走到这里说明不是 Key 问题、或候选 Key 已全部失败，直接上报原始错误。
-                            val errorText = "LLM 调用失败: ${e.message}"
-                            actionQueue.addLast(AgentAction.LlmError(errorText))
-                            callError = e.message ?: e.javaClass.simpleName
-                        } finally {
-                            val durationMillis = (SystemClock.elapsedRealtime() - callStartElapsed).toInt()
-                            val usage = stream.finalResponse
-                            runCatching {
-                                // 与适配器同源算一次「实际会发什么」：落库后能在统计页分辨
-                                // 「选了但没生效」「被降级」这些静默问题。
-                                val reasoningPlan = reasoningPlanFor(providerInUse, currentContext.reasoningEffort)
-                                llmCallRecordDao.insert(
-                                    LlmCallRecordEntity(
-                                        sessionId = currentContext.sessionId,
-                                        providerId = providerInUse.providerId.ifBlank { null },
-                                        model = providerInUse.model,
-                                        reasoningEffort = currentContext.reasoningEffort,
-                                        reasoningWire = reasoningPlan.wireSummary(),
-                                        reasoningClampedFrom = reasoningPlan.clampedFrom(currentContext.reasoningEffort),
-                                        kind = callKind,
-                                        inputTokens = usage?.inputTokens ?: 0,
-                                        outputTokens = usage?.outputTokens ?: 0,
-                                        cachedInputTokens = usage?.cachedInputTokens ?: 0,
-                                        cacheCreationTokens = usage?.cacheCreationTokens ?: 0,
-                                        ttfbMillis = stream.ttfbElapsed?.toInt(),
-                                        durationMillis = durationMillis,
-                                        status = when {
-                                            callCompleted -> "success"
-                                            callError != null -> "error"
-                                            else -> "cancelled"
-                                        },
-                                        errorMessage = callError,
-                                        stopReason = usage?.stopReason,
-                                        retryCount = stream.retryAttempts,
-                                        createdAt = callStartWall
-                                    )
-                                )
-                            }
-                        }
+                        val result = executeLlmCall(
+                            state = state,
+                            context = currentContext,
+                            tools = currentTools,
+                            provider = aiProvider,
+                            systemPrompt = systemPrompt,
+                            modelMetadata = metadata,
+                            baselineEstimate = baselineEstimate,
+                            baselineUsage = baselineUsage,
+                            compactionAttemptFailed = compactionAttemptFailed,
+                            overflowRecoveryAttempted = overflowRecoveryAttempted,
+                            hookSessionId = hookSessionId,
+                            hookRunId = hookRunId,
+                            hookScope = hookScope,
+                            hookAgentName = hookAgentName
+                        ) { send(it) }
+                        state = result.state
+                        baselineEstimate = result.baselineEstimate
+                        baselineUsage = result.baselineUsage
+                        compactionAttemptFailed = result.compactionAttemptFailed
+                        overflowRecoveryAttempted = result.overflowRecoveryAttempted
+                        hookToolCalls += result.toolCalls
+                        actionQueue.addLast(result.nextAction)
                     }
                     is AgentSideEffect.RequestPermission -> {
+                        if (hookSessionId != null) {
+                            agentNotificationCenter.peek(hookSessionId)
+                                .lastOrNull { it.kind == AgentNotificationKind.MODE_CHANGE }
+                                ?.newMode
+                                ?.let { newMode ->
+                                    currentContext = applyExternalModeChange(currentContext, newMode)
+                                }
+                        }
                         val tool = toolRegistry.getTool(effect.toolCall.name)
-                        val argsPreview = JsonObject(effect.toolCall.arguments).toString().take(500)
-                        val checkResult = requestPermissionIfNeeded(tool, effect.toolCall.id, effect.toolCall.arguments, argsPreview, currentContext.permissionMode, currentContext.sessionId)
+                        var toolCall = effect.toolCall
+                        val hookDecision = if (tool != null && hookSessionId != null) {
+                            pluginHookDispatcher.beforeToolCall(
+                                sessionId = hookSessionId,
+                                runId = hookRunId,
+                                callId = toolCall.id,
+                                toolName = toolCall.name,
+                                mode = currentContext.mode.name,
+                                scope = hookScope,
+                                agentName = hookAgentName,
+                                arguments = JsonObject(toolCall.arguments)
+                            )
+                        } else {
+                            null
+                        }
+                        if (hookDecision != null) {
+                            toolCall = toolCall.copy(
+                                arguments = hookDecision.arguments ?: JsonObject(toolCall.arguments)
+                            )
+                        }
+                        val argsPreview = JsonObject(toolCall.arguments).toString().take(500)
+                        // 参数可能已被插件改写：必须按最终参数重新走完整权限判断，原批准不沿用。
+                        val checkResult = if (hookDecision?.denied == true) {
+                            PermissionCheckResult(
+                                approved = false,
+                                denyReason = hookDecision.denyReason ?: "插件阻止了该工具调用",
+                                errorCode = PLUGIN_HOOK_DENIED
+                            )
+                        } else {
+                            requestPermissionIfNeeded(
+                                tool = tool,
+                                callId = toolCall.id,
+                                arguments = toolCall.arguments,
+                                argsPreview = argsPreview,
+                                mode = currentContext.permissionMode,
+                                sessionId = currentContext.sessionId,
+                                runId = hookRunId,
+                                scope = hookScope,
+                                agentName = hookAgentName,
+                                excludedPluginId = hookDecision?.delegation?.hook?.pluginId
+                            )
+                        }
 
+                        delegations.remove(toolCall.id)
+                        if (checkResult.approved) {
+                            hookDecision?.delegation?.let { delegations[toolCall.id] = it }
+                        }
                         if (!checkResult.approved) {
                             val rawResult = ToolResult.Error(checkResult.denyReason, checkResult.errorCode).toTransportString()
-                            send(AgentEvent.ToolCallFinished(effect.toolCall.id, effect.toolCall.name, rawResult, true, argsPreview))
+                            send(AgentEvent.ToolCallFinished(toolCall.id, toolCall.name, rawResult, true, argsPreview))
                         } else {
-                            send(AgentEvent.ToolCallStarted(effect.toolCall.id, effect.toolCall.name, argsPreview))
+                            send(AgentEvent.ToolCallStarted(toolCall.id, toolCall.name, argsPreview))
                         }
-                        actionQueue.addLast(AgentAction.PermissionEvaluated(effect.toolCall, checkResult.approved, argsPreview, checkResult.denyReason, checkResult.errorCode))
+                        actionQueue.addLast(AgentAction.PermissionEvaluated(toolCall, checkResult.approved, argsPreview, checkResult.denyReason, checkResult.errorCode))
                     }
                     is AgentSideEffect.CancelToolBatch -> {
                         // 整批取消：已批准未执行的工具补发完成事件（内容为未执行），
                         // 让 ViewModel 清理 runningTool 并 REPLACE 掉「执行中」占位消息。
                         effect.toolCalls.forEach { toolCall ->
+                            delegations.remove(toolCall.id)
                             send(
                                 AgentEvent.ToolCallFinished(
                                     id = toolCall.id,
@@ -769,141 +697,710 @@ class StatefulAgentWorkflow @Inject constructor(
                         }
                     }
                     is AgentSideEffect.ExecuteToolBatch -> {
-                        // 并行执行本批已批准的工具。先统一记录 checkpoint（editFile/writeFile 修改前快照），
-                        // 再并行执行；mode 切换检查在结果收集后于主协程串行处理（planApproval 单例）。
-                        val toolCalls = effect.toolCalls
-                        toolCalls.forEach { toolCall ->
-                            if (toolCall.name == "editFile" || toolCall.name == "writeFile") {
-                                (toolCall.arguments["path"] as? JsonPrimitive)?.contentOrNull?.let { path ->
-                                    currentContext.sessionId?.let { sid ->
-                                        checkpointManager.beforeFileModified(sid, path)
-                                    }
-                                }
-                            }
-                        }
-
-                        val runResults = if (toolCalls.isEmpty()) {
-                            emptyList()
-                        } else {
-                            coroutineScope {
-                                val pathLocks = ConcurrentHashMap<String, Mutex>()
-                                toolCalls.map { toolCall ->
-                                    async {
-                                        val run: suspend () -> ToolRunResult = {
-                                            val tool = toolRegistry.getTool(toolCall.name)
-                                            if (tool is StreamingAgentTool) {
-                                                runToolStream(tool, toolCall, currentContext) { send(it) }
-                                            } else {
-                                                runToolSync(tool, toolCall, currentContext)
-                                            }
-                                        }
-                                        // 同一批里针对同一路径的调用必须串行：并行会让「读-改-写」互相覆盖，
-                                        // 并让写入方的回读校验看到别人的内容而误报失败。不同路径仍并行。
-                                        val path = (toolCall.arguments["path"] as? JsonPrimitive)?.contentOrNull
-                                        if (path.isNullOrBlank()) run()
-                                        else pathLocks.computeIfAbsent(path) { Mutex() }.withLock { run() }
-                                    }
-                                }.awaitAll()
-                            }
-                        }
-
-                        // 串行处理 mode 切换并组装批量结果。
-                        val batchResults = mutableListOf<ToolBatchResult>()
-                        toolCalls.forEachIndexed { index, toolCall ->
-                            val runResult = runResults.getOrNull(index)
-                                ?: ToolRunResult(ToolResult.Error("工具未执行", "TOOL_NOT_EXECUTED").toTransportString(), true)
-                            var rawResult = runResult.raw
-                            var isError = runResult.isError
-                            val (newCtx, updated) = checkAndUpdateMode(toolCall, isError, currentContext)
-                            if (updated) {
-                                val reason = (toolCall.arguments["reason"] as? JsonPrimitive)?.content?.trim()
-                                    ?: toolCall.arguments["reason"]?.toString()?.replace("\"", "")?.trim()
-                                    ?: ""
-                                send(AgentEvent.ModeChanged(newCtx.mode, reason))
-
-                                // 退出 PLAN 时挂起 workflow，等待用户在计划审查面板批准后才继续
-                                if (currentContext.mode == AgentMode.PLAN && newCtx.mode != AgentMode.PLAN) {
-                                    val choice = planApprovalManager.awaitApproval(reason, currentContext.sessionId)
-                                    if (choice == PlanApprovalChoice.APPROVE) {
-                                        currentContext = newCtx
-                                        // system 与 mode 已解耦（SystemPromptProvider 不再注入模式提示词），
-                                        // 切换不重建 systemPrompt，避免 system 前缀变化打断缓存；模式状态通过工具结果与下轮消息提醒告知。
-                                        rawResult = appendPlanModeNotice(rawResult, buildModeSwitchNotice(newCtx.mode))
-                                    } else {
-                                        // 用户选择继续反馈，回滚到 PLAN 模式，修正工具结果让 AI 知道切换被取消并等待用户反馈
-                                        currentContext = currentContext.copy(mode = AgentMode.PLAN)
-                                        rawResult = ToolResult.Error(
-                                            appContext.getString(R.string.plan_mode_refinement_requested),
-                                            "MODE_SWITCH_REJECTED"
-                                        ).toTransportString()
-                                        isError = true
-                                    }
-                                } else {
-                                    currentContext = newCtx
-                                    rawResult = appendPlanModeNotice(rawResult, buildModeSwitchNotice(newCtx.mode))
-                                }
-                            }
-                            batchResults.add(ToolBatchResult(toolCall.id, toolCall.name, rawResult, isError, runResult.attachments, runResult.images))
-                        }
-
-                        // 本轮内到达的后台任务/子代理完成通知：搭在本批最后一条工具结果上立即送达，
-                        // AI 当轮即可感知，不必等本轮结束再起新一轮。ack 放到完成事件发出（结果已落库）之后：
-                        // 中途被取消时通知仍留在队列里，由后续批次或本轮结束的兜底路径送达。
-                        val notifySessionId = currentContext.sessionId
-                        val notifications = if (notifySessionId != null && batchResults.isNotEmpty()) {
-                            agentNotificationCenter.peek(notifySessionId)
-                        } else {
-                            emptyList()
-                        }
-                        if (notifications.isNotEmpty()) {
-                            val modeChange = notifications.lastOrNull { it.kind == AgentNotificationKind.MODE_CHANGE }
-                            val newMode = modeChange?.newMode
-                            if (newMode != null) {
-                                // 用户在工作期间切换模式：本轮后续批次的权限判定立即改用新模式。
-                                // 与 SessionUseCase.updateMode 保持同一套语义：进入 PLAN 记下进入前的模式，其余情况清空。
-                                val prevMode = currentContext.mode
-                                currentContext = if (newMode == AgentMode.PLAN) {
-                                    currentContext.copy(
-                                        mode = AgentMode.PLAN,
-                                        modeBeforePlan = if (prevMode != AgentMode.PLAN) prevMode else currentContext.modeBeforePlan
-                                    )
-                                } else {
-                                    currentContext.copy(mode = newMode, modeBeforePlan = null)
-                                }
-                            }
-                            val last = batchResults.last()
-                            val outgoingNotifications = if (newMode != null) {
-                                notifications.map { item ->
-                                    if (item === modeChange) {
-                                        item.copy(detail = listOfNotNull(
-                                            item.detail?.takeIf { it.isNotBlank() },
-                                            buildExternalModeSwitchNotice(newMode).trim()
-                                        ).joinToString("\n\n"))
-                                    } else item
-                                }
-                            } else notifications
-                            val injected = eventInjector.inject(last.result, outgoingNotifications)
-                            batchResults[batchResults.lastIndex] = last.copy(result = injected)
-                        }
-
-                        // 逐个推送完成事件（保持与 batchToolCalls 一致顺序），并进入收尾。
-                        batchResults.forEach { br ->
-                            val persisted = kotlinx.coroutines.CompletableDeferred<Unit>()
-                            send(AgentEvent.ToolCallFinished(br.id, br.toolName, br.result, br.isError,
-                                attachments = br.attachments, persisted = persisted))
-                            persisted.await()
-                        }
-                        if (notifySessionId != null && notifications.isNotEmpty()) {
-                            agentNotificationCenter.ack(notifySessionId, notifications.map { it.seq })
-                        }
+                        val (updatedContext, batchResults) = executeToolBatch(
+                            toolCalls = effect.toolCalls,
+                            context = currentContext,
+                            delegations = delegations,
+                            hookSessionId = hookSessionId,
+                            hookRunId = hookRunId,
+                            hookScope = hookScope,
+                            hookAgentName = hookAgentName
+                        ) { send(it) }
+                        currentContext = updatedContext
                         actionQueue.addLast(AgentAction.ToolBatchFinished(batchResults))
                     }
                 }
             }
         }
         
-        state.error?.let { send(AgentEvent.Failed(it, state.errorCode)) }
+        state.error?.let {
+            hookTerminalError = true
+            hookErrorCode = state.errorCode
+            send(AgentEvent.Failed(it, state.errorCode))
+        }
+        hookMode = currentContext.mode.name
         send(AgentEvent.Completed)
+        hookCompleted = true
+    }.onCompletion { cause ->
+        runCatching { runProvider?.close() }
+        if (!hookStarted || hookSessionId == null) return@onCompletion
+        val status = when {
+            hookCompleted -> if (hookTerminalError) "error" else "success"
+            cause is CancellationException -> "cancelled"
+            cause != null -> "error"
+            hookTerminalError -> "error"
+            else -> "success"
+        }
+        val code = if (status == "error" && hookErrorCode == null) {
+            cause?.javaClass?.simpleName
+        } else {
+            hookErrorCode
+        }
+        pluginHookDispatcher.dispatchRunFinished(
+            sessionId = hookSessionId,
+            runId = hookRunId,
+            mode = hookMode,
+            scope = hookScope,
+            agentName = hookAgentName,
+            status = status,
+            toolCalls = hookToolCalls,
+            errorCode = code
+        )
+    }
+    }
+
+    private suspend fun executeLlmCall(
+        state: AgentSessionState,
+        context: AgentContext,
+        tools: List<AgentTool>,
+        provider: AIProvider,
+        systemPrompt: String,
+        modelMetadata: ModelMetadata,
+        baselineEstimate: Int,
+        baselineUsage: Int,
+        compactionAttemptFailed: Boolean,
+        overflowRecoveryAttempted: Boolean,
+        hookSessionId: String?,
+        hookRunId: String,
+        hookScope: String,
+        hookAgentName: String?,
+        sendEvent: suspend (AgentEvent) -> Unit
+    ): LlmCallResult {
+        val compactionProvider = resolveCompactionFallbackProvider(context.sessionId) ?: provider
+        val roomSessionId = when (val turn = context.turn) {
+            null -> context.sessionId
+            else -> (turn.sessionRef as? SessionRef.Room)?.opaqueId
+        }
+        var currentState = state
+        var currentBaselineEstimate = baselineEstimate
+        var currentBaselineUsage = baselineUsage
+        var didCompactionAttemptFail = compactionAttemptFailed
+        var didAttemptOverflowRecovery = overflowRecoveryAttempted
+        var compactedMessages = currentState.messages
+
+        if (!didCompactionAttemptFail) {
+            val estimate = kotlinx.coroutines.withContext(Dispatchers.Default) {
+                ContextTokenEstimator.estimate(systemPrompt, currentState.messages, tools)
+            }
+            val predictedInput = ContextTokenEstimator.calibrated(
+                estimate,
+                currentBaselineEstimate,
+                currentBaselineUsage
+            )
+            val compaction = contextCompactor.compactIfNeeded(
+                currentState.messages,
+                compactionProvider,
+                roomSessionId,
+                windowProvider = provider,
+                systemPrompt = systemPrompt,
+                tools = tools,
+                currentInputTokens = predictedInput,
+                persistence = context.turn?.persistence,
+                onEvent = { event ->
+                    if (event is AgentEvent.CompactionFailed) didCompactionAttemptFail = true
+                    sendEvent(event)
+                }
+            )
+            compactedMessages = compaction.messages
+            if (compaction.compacted) {
+                currentState = currentState.copy(messages = compaction.messages)
+                currentBaselineUsage = 0
+                currentBaselineEstimate = 0
+                pluginHookDispatcher.dispatchCompaction(
+                    sessionId = hookSessionId,
+                    runId = hookRunId,
+                    mode = context.mode.name,
+                    scope = hookScope,
+                    agentName = hookAgentName,
+                    estimatedInputTokens = predictedInput
+                )
+            }
+        }
+
+        val requestEstimate = kotlinx.coroutines.withContext(Dispatchers.Default) {
+            ContextTokenEstimator.estimate(systemPrompt, compactedMessages, tools)
+        }
+        val predictedInput = ContextTokenEstimator.calibrated(
+            requestEstimate,
+            currentBaselineEstimate,
+            currentBaselineUsage
+        )
+        val inputBudget = ModelContextPolicy.effectiveInputBudget(modelMetadata)
+        sendEvent(AgentEvent.ContextUsage(predictedInput, inputBudget, true))
+        if (predictedInput >= inputBudget) {
+            return LlmCallResult(
+                currentState,
+                currentBaselineEstimate,
+                currentBaselineUsage,
+                didCompactionAttemptFail,
+                didAttemptOverflowRecovery,
+                0,
+                AgentAction.LlmError("", "input_budget_exceeded")
+            )
+        }
+
+        val requestId = UUID.randomUUID().toString()
+        pluginHookDispatcher.dispatchRequestStarted(
+            sessionId = hookSessionId,
+            runId = hookRunId,
+            requestId = requestId,
+            mode = context.mode.name,
+            scope = hookScope,
+            agentName = hookAgentName,
+            messageCount = compactedMessages.size,
+            toolCount = tools.size,
+            estimatedInputTokens = predictedInput
+        )
+        // 没有可信会话上下文时不创建请求身份，HTTP hook 中相关字段保持 null。
+        val httpContext = hookSessionId?.let { sessionId ->
+            AgentHttpRequestContext(
+                runId = hookRunId,
+                sessionId = sessionId,
+                scope = hookScope,
+                agentName = hookAgentName,
+                mode = context.mode.name,
+                requestId = requestId
+            )
+        }
+
+        val callStartElapsed = SystemClock.elapsedRealtime()
+        val callStartWall = System.currentTimeMillis()
+        var callError: String? = null
+        var callCompleted = false
+        var hookToolCalls = 0
+        var callDurationMillis: Int? = null
+        val responseMessageId = UUID.randomUUID().toString()
+        val stream = StreamAccumulator(callStartElapsed, responseMessageId, emit = sendEvent)
+        var nextAction: AgentAction? = null
+        var messageUsageForEvent: ContextTokenEstimator.TokenUsageResolution? = null
+        var messageUsageStatus: String? = null
+
+        try {
+            val supportsVision = activeModelSupportsVision(context)
+            val messagesToSend = sanitizeImagesForModel(compactedMessages, supportsVision)
+            val modelOutputLimit = provider.maxOutputTokens
+            if (provider is AnthropicAdapter) {
+                // 部分 Messages 端点会在生成前校验输入与 max_tokens 的总和。
+                val contextWindow = modelMetadata.contextTokens.takeIf { it > 0 } ?: ModelContextPolicy.DEFAULT_CONTEXT_TOKENS
+                val outputLimit = modelOutputLimit?.takeIf { it > 0 } ?: ModelContextPolicy.outputReserveTokens(modelMetadata)
+                provider.maxOutputTokens = outputLimit.coerceAtMost(contextWindow - predictedInput)
+            }
+            try {
+                provider.completeStream(
+                    systemPrompt = systemPrompt,
+                    messages = messagesToSend,
+                    tools = tools,
+                    reasoningEffort = context.reasoningEffort,
+                    fastMode = context.fastMode,
+                    httpContext = httpContext
+                ).collect { stream.onChunk(it) }
+            } finally {
+                if (provider is AnthropicAdapter) provider.maxOutputTokens = modelOutputLimit
+            }
+            callDurationMillis = stream.durationElapsed?.toInt()
+                ?: (SystemClock.elapsedRealtime() - callStartElapsed).toInt()
+            stream.flush()
+            val aiResponse = stream.finalResponse ?: AIResponse(content = stream.text.toString())
+            hookToolCalls = aiResponse.toolCalls.size
+            val (persistedImages, attachments) = if (aiResponse.images.isNotEmpty()) {
+                persistModelImages(aiResponse.images)
+            } else {
+                emptyList<AgentImage>() to emptyList()
+            }
+            callCompleted = true
+
+            if (aiResponse.stopReason == "model_context_window_exceeded" && !didAttemptOverflowRecovery) {
+                didAttemptOverflowRecovery = true
+                val recovery = contextCompactor.compactIfNeeded(
+                    currentState.messages,
+                    compactionProvider,
+                    roomSessionId,
+                    force = true,
+                    windowProvider = provider,
+                    systemPrompt = systemPrompt,
+                    tools = tools,
+                    currentInputTokens = predictedInput,
+                    onEvent = sendEvent,
+                    persistence = context.turn?.persistence
+                )
+                if (recovery.compacted) {
+                    currentState = currentState.copy(messages = recovery.messages)
+                    currentBaselineUsage = 0
+                    currentBaselineEstimate = 0
+                    nextAction = AgentAction.InitRequest(recovery.messages)
+                }
+            }
+
+            if (nextAction == null) {
+                val messageUsage = resolveUsageForMessage(
+                    reported = aiResponse,
+                    status = "success",
+                    content = aiResponse.content,
+                    reasoning = stream.reasoning.toString(),
+                    toolCalls = aiResponse.toolCalls,
+                    systemPrompt = systemPrompt,
+                    messages = compactedMessages,
+                    tools = tools,
+                    provider = provider
+                )
+                messageUsageForEvent = messageUsage
+                messageUsageStatus = "success"
+                currentBaselineEstimate = requestEstimate
+                currentBaselineUsage = aiResponse.inputTokens
+                sendEvent(
+                    AgentEvent.ContextUsage(
+                        if (currentBaselineUsage > 0) currentBaselineUsage else messageUsage.inputTokens,
+                        inputBudget,
+                        currentBaselineUsage <= 0
+                    )
+                )
+                val responseWithReasoning = if (stream.reasoning.isNotEmpty()) {
+                    aiResponse.copy(reasoning = stream.reasoning.toString())
+                } else {
+                    aiResponse
+                }
+
+                if (aiResponse.content.isNotBlank() || aiResponse.toolCalls.isNotEmpty() || attachments.isNotEmpty()) {
+                    val persisted = kotlinx.coroutines.CompletableDeferred<Unit>()
+                    sendEvent(
+                        AgentEvent.AssistantText(
+                            aiResponse.content,
+                            aiResponse.toolCalls,
+                            stream.reasoning.toString(),
+                            aiResponse.signature ?: "",
+                            messageUsage.inputTokens,
+                            messageUsage.outputTokens,
+                            aiResponse.cachedInputTokens,
+                            aiResponse.thinkingBlocksJson ?: "",
+                            attachments = attachments,
+                            messageId = responseMessageId,
+                            persisted = persisted,
+                            ttfbMillis = stream.ttfbElapsed?.toInt(),
+                            generationWindowMillis = stream.generationWindowMillis(callDurationMillis)
+                        )
+                    )
+                    persisted.await()
+                }
+                nextAction = AgentAction.LlmResponse(
+                    if (persistedImages.isNotEmpty()) responseWithReasoning.copy(images = persistedImages)
+                    else responseWithReasoning,
+                    messageId = responseMessageId
+                )
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            callDurationMillis = (SystemClock.elapsedRealtime() - callStartElapsed).toInt()
+            // 签名校验失败：按官方恢复步骤清掉报错位置及其后的 thinking 快照、落库，再重发一次。
+            if (error is ThinkingSignatureInvalidException && stream.text.isEmpty() && stream.reasoning.isEmpty()) {
+                val (stripped, changedIds) = stripThinkingSnapshots(currentState.messages, error.fromMessageId)
+                if (changedIds.isNotEmpty()) {
+                    currentState = currentState.copy(messages = stripped)
+                    context.sessionId?.let { sessionId ->
+                        runCatching { messagePersistenceUseCase.clearThinkingSnapshots(sessionId, changedIds) }
+                    }
+                    callError = error.message
+                    nextAction = AgentAction.InitRequest(stripped)
+                }
+            }
+            if (!didAttemptOverflowRecovery && stream.text.isEmpty() && stream.reasoning.isEmpty() && isContextOverflow(error)) {
+                didAttemptOverflowRecovery = true
+                val recovery = contextCompactor.compactIfNeeded(
+                    currentState.messages,
+                    compactionProvider,
+                    roomSessionId,
+                    force = true,
+                    windowProvider = provider,
+                    systemPrompt = systemPrompt,
+                    tools = tools,
+                    currentInputTokens = predictedInput,
+                    onEvent = sendEvent,
+                    persistence = context.turn?.persistence
+                )
+                if (recovery.compacted) {
+                    currentState = currentState.copy(messages = recovery.messages)
+                    currentBaselineUsage = 0
+                    currentBaselineEstimate = 0
+                    callError = error.message
+                    nextAction = AgentAction.InitRequest(recovery.messages)
+                }
+            }
+            if (nextAction == null) {
+                val partial = stream.text.toString()
+                val reasoning = stream.reasoning.toString()
+                if (partial.isNotEmpty() || reasoning.isNotBlank()) {
+                    val messageUsage = resolveUsageForMessage(
+                        reported = stream.finalResponse,
+                        status = "error",
+                        content = partial,
+                        reasoning = reasoning,
+                        toolCalls = emptyList(),
+                        systemPrompt = systemPrompt,
+                        messages = compactedMessages,
+                        tools = tools,
+                        provider = provider
+                    )
+                    messageUsageForEvent = messageUsage
+                    messageUsageStatus = "error"
+                    sendEvent(AgentEvent.AssistantText(
+                        partial,
+                        emptyList(),
+                        reasoning,
+                        inputTokens = messageUsage.inputTokens,
+                        outputTokens = messageUsage.outputTokens,
+                        messageId = responseMessageId
+                    ))
+                }
+                nextAction = AgentAction.LlmError("LLM 调用失败: ${error.message}")
+                callError = error.message ?: error.javaClass.simpleName
+            }
+        } finally {
+            recordRequestFinished(
+                stream = stream,
+                context = context,
+                provider = provider,
+                callStartElapsed = callStartElapsed,
+                callStartWall = callStartWall,
+                callDurationMillis = callDurationMillis,
+                callCompleted = callCompleted,
+                callError = callError,
+                messageUsageForEvent = messageUsageForEvent,
+                messageUsageStatus = messageUsageStatus,
+                requestId = requestId,
+                hookSessionId = hookSessionId,
+                hookRunId = hookRunId,
+                hookScope = hookScope,
+                hookAgentName = hookAgentName,
+                systemPrompt = systemPrompt,
+                messages = compactedMessages,
+                tools = tools
+            )
+        }
+
+        return LlmCallResult(
+            currentState,
+            currentBaselineEstimate,
+            currentBaselineUsage,
+            didCompactionAttemptFail,
+            didAttemptOverflowRecovery,
+            hookToolCalls,
+            checkNotNull(nextAction)
+        )
+    }
+
+    private fun resolveUsageForMessage(
+        reported: AIResponse?,
+        status: String,
+        content: String,
+        reasoning: String,
+        toolCalls: List<ToolCall>,
+        systemPrompt: String,
+        messages: List<AgentMessage>,
+        tools: List<AgentTool>,
+        provider: AIProvider
+    ): ContextTokenEstimator.TokenUsageResolution = ContextTokenEstimator.resolveUsage(
+        reported = reported,
+        status = status,
+        hasOutputContent = content.isNotEmpty() || reasoning.isNotEmpty() || toolCalls.isNotEmpty(),
+        estimateInput = {
+            ContextTokenEstimator.estimateRequest(systemPrompt, messages, tools, provider.model)
+        },
+        estimateOutput = {
+            ContextTokenEstimator.estimateAssistantOutput(content, reasoning, toolCalls, provider.model)
+        }
+    )
+
+    private suspend fun recordRequestFinished(
+        stream: StreamAccumulator,
+        context: AgentContext,
+        provider: AIProvider,
+        callStartElapsed: Long,
+        callStartWall: Long,
+        callDurationMillis: Int?,
+        callCompleted: Boolean,
+        callError: String?,
+        messageUsageForEvent: ContextTokenEstimator.TokenUsageResolution?,
+        messageUsageStatus: String?,
+        requestId: String,
+        hookSessionId: String?,
+        hookRunId: String,
+        hookScope: String,
+        hookAgentName: String?,
+        systemPrompt: String,
+        messages: List<AgentMessage>,
+        tools: List<AgentTool>
+    ) {
+        val durationMillis = callDurationMillis ?: (SystemClock.elapsedRealtime() - callStartElapsed).toInt()
+        val usage = stream.finalResponse
+        val outputContent = usage?.content?.takeIf { it.isNotEmpty() } ?: stream.text.toString()
+        val outputReasoning = usage?.reasoning?.takeIf { it.isNotEmpty() } ?: stream.reasoning.toString()
+        val outputToolCalls = usage?.toolCalls.orEmpty()
+        val status = when {
+            callCompleted -> "success"
+            callError != null -> "error"
+            else -> "cancelled"
+        }
+        val resolvedUsage = messageUsageForEvent?.takeIf { messageUsageStatus == status }
+            ?: resolveUsageForMessage(
+                reported = usage,
+                status = status,
+                content = outputContent,
+                reasoning = outputReasoning,
+                toolCalls = outputToolCalls,
+                systemPrompt = systemPrompt,
+                messages = messages,
+                tools = tools,
+                provider = provider
+            )
+        pluginHookDispatcher.dispatchRequestFinished(
+            sessionId = hookSessionId,
+            runId = hookRunId,
+            requestId = requestId,
+            mode = context.mode.name,
+            scope = hookScope,
+            agentName = hookAgentName,
+            status = status,
+            inputTokens = usage?.inputTokens ?: 0,
+            outputTokens = usage?.outputTokens ?: 0,
+            toolCalls = usage?.toolCalls?.size ?: 0,
+            durationMs = durationMillis,
+            stopReason = usage?.stopReason,
+            errorCode = callError
+        )
+        withContext(NonCancellable) {
+            runCatching {
+                val reasoningPlan = reasoningPlanFor(provider, context.reasoningEffort)
+                if (context.turn != null) {
+                    context.turn.persistence.recordLlmCall(
+                        LlmCallStats(
+                            providerId = provider.providerId.ifBlank { null },
+                            model = provider.model,
+                            kind = "chat",
+                            inputTokens = resolvedUsage.inputTokens,
+                            outputTokens = resolvedUsage.outputTokens,
+                            cachedInputTokens = usage?.cachedInputTokens ?: 0,
+                            durationMillis = durationMillis,
+                            status = status,
+                            errorMessage = callError,
+                            stopReason = usage?.stopReason,
+                            createdAt = callStartWall,
+                            cacheCreationTokens = usage?.cacheCreationTokens ?: 0,
+                            reasoningEffort = context.reasoningEffort,
+                            reasoningWire = reasoningPlan.wireSummary(),
+                            reasoningClampedFrom = reasoningPlan.clampedFrom(context.reasoningEffort),
+                            ttfbMillis = stream.ttfbElapsed?.toInt(),
+                            retryCount = stream.retryAttempts,
+                            tokensEstimated = resolvedUsage.estimated
+                        )
+                    )
+                } else {
+                    llmCallRecordDao.insert(
+                        LlmCallRecordEntity(
+                            sessionId = context.sessionId,
+                            providerId = provider.providerId.ifBlank { null },
+                            model = provider.model,
+                            reasoningEffort = context.reasoningEffort,
+                            reasoningWire = reasoningPlan.wireSummary(),
+                            reasoningClampedFrom = reasoningPlan.clampedFrom(context.reasoningEffort),
+                            kind = "chat",
+                            inputTokens = resolvedUsage.inputTokens,
+                            outputTokens = resolvedUsage.outputTokens,
+                            cachedInputTokens = usage?.cachedInputTokens ?: 0,
+                            cacheCreationTokens = usage?.cacheCreationTokens ?: 0,
+                            ttfbMillis = stream.ttfbElapsed?.toInt(),
+                            durationMillis = durationMillis,
+                            status = status,
+                            errorMessage = callError,
+                            stopReason = usage?.stopReason,
+                            retryCount = stream.retryAttempts,
+                            tokensEstimated = resolvedUsage.estimated,
+                            createdAt = callStartWall
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    // Keep batch orchestration outside channelFlow so its suspend state machine stays bounded.
+    private suspend fun executeToolBatch(
+        toolCalls: List<ToolCall>,
+        context: AgentContext,
+        delegations: MutableMap<String, ToolDelegation>,
+        hookSessionId: String?,
+        hookRunId: String,
+        hookScope: String,
+        hookAgentName: String?,
+        sendEvent: suspend (AgentEvent) -> Unit
+    ): Pair<AgentContext, List<ToolBatchResult>> {
+        var currentContext = context
+        val toolStartedAt = ConcurrentHashMap<String, Long>()
+        toolCalls.forEach { toolCall ->
+            if (toolCall.id !in delegations && (toolCall.name == "editFile" || toolCall.name == "writeFile")) {
+                (toolCall.arguments["path"] as? JsonPrimitive)?.contentOrNull?.let { path ->
+                    currentContext.sessionId?.let { sessionId ->
+                        if (currentContext.turn == null || currentContext.turn.sessionRef is SessionRef.Room) {
+                            checkpointManager.beforeFileModified(sessionId, path)
+                        }
+                    }
+                }
+            }
+        }
+
+        val runResults = if (toolCalls.isEmpty()) {
+            emptyList()
+        } else {
+            coroutineScope {
+                val pathLocks = ConcurrentHashMap<String, Mutex>()
+                toolCalls.map { toolCall ->
+                    async {
+                        toolStartedAt[toolCall.id] = SystemClock.elapsedRealtime()
+                        pluginHookDispatcher.dispatchToolStarted(
+                            sessionId = hookSessionId,
+                            runId = hookRunId,
+                            callId = toolCall.id,
+                            toolName = toolCall.name,
+                            mode = currentContext.mode.name,
+                            scope = hookScope,
+                            agentName = hookAgentName
+                        )
+                        val run: suspend () -> ToolRunResult = {
+                            val delegation = delegations[toolCall.id]
+                            val tool = toolRegistry.getTool(toolCall.name)
+                            if (delegation != null) {
+                                runToolDelegate(delegation, hookRunId, toolCall, sendEvent)
+                            } else if (tool is StreamingAgentTool) {
+                                runToolStream(tool, toolCall, currentContext, sendEvent)
+                            } else {
+                                runToolSync(tool, toolCall, currentContext)
+                            }
+                        }
+                        // Same-path calls must remain serial; calls for different paths can still run concurrently.
+                        val path = (toolCall.arguments["path"] as? JsonPrimitive)?.contentOrNull
+                        if (path.isNullOrBlank()) run()
+                        else pathLocks.computeIfAbsent(path) { Mutex() }.withLock { run() }
+                    }
+                }.awaitAll()
+            }
+        }
+
+        val batchResults = mutableListOf<ToolBatchResult>()
+        toolCalls.forEachIndexed { index, toolCall ->
+            delegations.remove(toolCall.id)
+            val runResult = runResults.getOrNull(index)
+                ?: ToolRunResult(ToolResult.Error("工具未执行", "TOOL_NOT_EXECUTED").toTransportString(), true)
+            var rawResult = runResult.raw
+            var isError = runResult.isError
+            val (newContext, updated) = checkAndUpdateMode(toolCall, isError, currentContext)
+            if (updated) {
+                val previousMode = currentContext.mode
+                val workspaceRef = pluginObservations.captureWorkspaceRef()
+                val reason = (toolCall.arguments["reason"] as? JsonPrimitive)?.content?.trim()
+                    ?: toolCall.arguments["reason"]?.toString()?.replace("\"", "")?.trim()
+                    ?: ""
+                sendEvent(AgentEvent.ModeChanged(newContext.mode, reason))
+
+                if (currentContext.mode == AgentMode.PLAN && newContext.mode != AgentMode.PLAN) {
+                    val choice = planApprovalManager.awaitApproval(reason, currentContext.sessionId)
+                    if (choice == PlanApprovalChoice.APPROVE) {
+                        currentContext = newContext
+                        rawResult = appendPlanModeNotice(rawResult, buildModeSwitchNotice(newContext.mode))
+                    } else {
+                        currentContext = currentContext.withMode(AgentMode.PLAN)
+                        rawResult = ToolResult.Error(
+                            appContext.getString(R.string.plan_mode_refinement_requested),
+                            "MODE_SWITCH_REJECTED"
+                        ).toTransportString()
+                        isError = true
+                    }
+                } else {
+                    currentContext = newContext
+                    rawResult = appendPlanModeNotice(rawResult, buildModeSwitchNotice(newContext.mode))
+                }
+                if (!isError && hookSessionId != null) {
+                    pluginObservations.modeChanged(
+                        hookSessionId, previousMode.name, currentContext.mode.name, source = "agent", workspaceRef = workspaceRef
+                    )
+                }
+            }
+            if (!isError && hookSessionId != null) {
+                val transform = pluginHookDispatcher.afterToolCall(
+                    sessionId = hookSessionId,
+                    runId = hookRunId,
+                    callId = toolCall.id,
+                    toolName = toolCall.name,
+                    mode = currentContext.mode.name,
+                    scope = hookScope,
+                    agentName = hookAgentName,
+                    data = { toolResultSuccessData(rawResult) }
+                )
+                transform.data?.let { rawResult = replaceToolResultData(rawResult, it) }
+            }
+            batchResults.add(ToolBatchResult(toolCall.id, toolCall.name, rawResult, isError, runResult.attachments, runResult.images))
+        }
+
+        batchResults.forEach { result ->
+            val startedAt = toolStartedAt.remove(result.id)
+            val duration = startedAt?.let { (SystemClock.elapsedRealtime() - it).toInt() } ?: 0
+            pluginHookDispatcher.dispatchToolFinished(
+                sessionId = hookSessionId,
+                runId = hookRunId,
+                callId = result.id,
+                toolName = result.toolName,
+                mode = currentContext.mode.name,
+                scope = hookScope,
+                agentName = hookAgentName,
+                status = if (result.isError) "error" else "success",
+                durationMs = duration
+            )
+        }
+
+        val notifySessionId = currentContext.sessionId
+        val notifications = if (notifySessionId != null && batchResults.isNotEmpty()) {
+            agentNotificationCenter.peek(notifySessionId)
+        } else {
+            emptyList()
+        }
+        if (notifications.isNotEmpty()) {
+            val modeChange = notifications.lastOrNull { it.kind == AgentNotificationKind.MODE_CHANGE }
+            val newMode = modeChange?.newMode
+            if (newMode != null) {
+                currentContext = applyExternalModeChange(currentContext, newMode)
+            }
+            val last = batchResults.last()
+            val outgoingNotifications = if (newMode != null) {
+                notifications.map { item ->
+                    if (item === modeChange) {
+                        item.copy(detail = listOfNotNull(
+                            item.detail?.takeIf { it.isNotBlank() },
+                            buildExternalModeSwitchNotice(newMode).trim()
+                        ).joinToString("\n\n"))
+                    } else item
+                }
+            } else notifications
+            batchResults[batchResults.lastIndex] = last.copy(
+                result = eventInjector.inject(last.result, outgoingNotifications)
+            )
+        }
+
+        batchResults.forEach { result ->
+            val persisted = kotlinx.coroutines.CompletableDeferred<Unit>()
+            sendEvent(
+                AgentEvent.ToolCallFinished(
+                    result.id,
+                    result.toolName,
+                    result.result,
+                    result.isError,
+                    attachments = result.attachments,
+                    persisted = persisted
+                )
+            )
+            persisted.await()
+        }
+        if (notifySessionId != null && notifications.isNotEmpty()) {
+            agentNotificationCenter.ack(notifySessionId, notifications.map { it.seq })
+        }
+        return currentContext to batchResults
     }
 
     /**
@@ -916,8 +1413,10 @@ class StatefulAgentWorkflow @Inject constructor(
      * UI 端反复重启打字机协程。按时间窗口合并，窗口内只保留最新累积文本，到窗口边界才发送，
      * 把下游事件频率压到 ~16/s；打字机渲染本身有 100ms 节流，少发中间态无感知。
      */
-    private class StreamAccumulator(
+    internal class StreamAccumulator(
         private val callStartElapsed: Long,
+        private val responseMessageId: String,
+        private val materialize: (StringBuilder) -> String = { it.toString() },
         private val emit: suspend (AgentEvent) -> Unit
     ) {
         private companion object {
@@ -932,19 +1431,26 @@ class StatefulAgentWorkflow @Inject constructor(
 
         var finalResponse: AIResponse? = null
         var ttfbElapsed: Long? = null
+        var durationElapsed: Long? = null
+        private var requestStartElapsed = callStartElapsed
         var retryAttempts = 0
 
-        private var pendingText: String? = null
-        private var pendingReasoning: String? = null
+        private var textDirty = false
+        private var reasoningDirty = false
         private var lastTextSentAt = 0L
         private var lastReasoningSentAt = 0L
 
         suspend fun onChunk(chunk: AIStreamChunk) {
             when (chunk) {
+                is AIStreamChunk.RequestQueued -> emit(AgentEvent.RequestQueued(chunk.requestsAhead))
+                AIStreamChunk.RequestStarted -> {
+                    requestStartElapsed = SystemClock.elapsedRealtime()
+                    emit(AgentEvent.RequestStarted)
+                }
                 is AIStreamChunk.TextDelta -> {
                     markTtfb()
                     text.append(chunk.text)
-                    pendingText = text.toString()
+                    textDirty = true
                     val now = SystemClock.elapsedRealtime()
                     if (now - lastTextSentAt >= DELTA_THROTTLE_MS) {
                         flushText()
@@ -955,7 +1461,7 @@ class StatefulAgentWorkflow @Inject constructor(
                     // 思考内容也算首字（推理模型先吐思考再吐正文）
                     markTtfb()
                     reasoning.append(chunk.text)
-                    pendingReasoning = reasoning.toString()
+                    reasoningDirty = true
                     val now = SystemClock.elapsedRealtime()
                     if (now - lastReasoningSentAt >= DELTA_THROTTLE_MS) {
                         flushReasoning()
@@ -974,6 +1480,7 @@ class StatefulAgentWorkflow @Inject constructor(
                 is AIStreamChunk.Final -> {
                     // 纯工具调用轮没有文本/思考增量，Final 是首个内容事件，兜底记为 TTFB
                     markTtfb()
+                    durationElapsed = SystemClock.elapsedRealtime() - requestStartElapsed
                     finalResponse = chunk.response
                 }
                 is AIStreamChunk.ToolCallDeclared -> {
@@ -991,30 +1498,40 @@ class StatefulAgentWorkflow @Inject constructor(
             flushReasoning()
         }
 
+        fun generationWindowMillis(totalDurationMillis: Int?): Int? {
+            val ttfb = ttfbElapsed ?: return null
+            val duration = totalDurationMillis ?: return null
+            return (duration - ttfb.toInt()).takeIf { it > 0 }
+        }
+
         private fun markTtfb() {
-            if (ttfbElapsed == null) ttfbElapsed = SystemClock.elapsedRealtime() - callStartElapsed
+            if (ttfbElapsed == null) {
+                ttfbElapsed = SystemClock.elapsedRealtime() - requestStartElapsed
+            }
         }
 
         /** 重试/换 Key 后重放：丢弃已推送内容，避免新旧文本拼接。 */
         private fun reset() {
             text.setLength(0)
             reasoning.setLength(0)
-            pendingText = null
-            pendingReasoning = null
+            textDirty = false
+            reasoningDirty = false
+            ttfbElapsed = null
+            durationElapsed = null
             lastTextSentAt = 0L
             lastReasoningSentAt = 0L
         }
 
         private suspend fun flushText() {
-            val t = pendingText ?: return
-            pendingText = null
-            emit(AgentEvent.AssistantDelta(t))
+            if (!textDirty) return
+            textDirty = false
+            emit(AgentEvent.AssistantDelta(materialize(text), responseMessageId))
         }
 
         private suspend fun flushReasoning() {
-            val t = pendingReasoning ?: return
-            pendingReasoning = null
-            emit(AgentEvent.ReasoningDelta(t))
+            if (!reasoningDirty) return
+            reasoningDirty = false
+            emit(AgentEvent.ReasoningDelta(materialize(reasoning), responseMessageId))
         }
     }
 
@@ -1023,6 +1540,34 @@ class StatefulAgentWorkflow @Inject constructor(
         val text = error.message.orEmpty().lowercase()
         return listOf("context_length_exceeded", "context_window_exceeded", "maximum context length",
             "prompt is too long", "input token limit").any { it in text }
+    }
+
+    /**
+     * 清掉 [fromMessageId] 及其后所有 assistant 消息的 thinking 快照。
+     * 定位失败时清理全部（官方允许的变体）；thinking 文本本身保留，只去掉回传用的签名与快照。
+     */
+    private fun stripThinkingSnapshots(
+        messages: List<AgentMessage>,
+        fromMessageId: String?
+    ): Pair<List<AgentMessage>, List<String>> {
+        val start = fromMessageId
+            ?.let { id -> messages.indexOfFirst { it.id == id } }
+            ?.takeIf { it >= 0 }
+            ?: 0
+        val changedIds = mutableListOf<String>()
+        val stripped = messages.mapIndexed { index, message ->
+            if (
+                index >= start &&
+                message is AgentMessage.AssistantMessage &&
+                (message.signature.isNotEmpty() || message.thinkingBlocksJson.isNotEmpty())
+            ) {
+                changedIds.add(message.id)
+                message.copy(signature = "", thinkingBlocksJson = "")
+            } else {
+                message
+            }
+        }
+        return stripped to changedIds
     }
 
     private suspend fun runToolSync(tool: AgentTool?, toolCall: ToolCall, context: AgentContext): ToolRunResult {
@@ -1048,8 +1593,38 @@ class StatefulAgentWorkflow @Inject constructor(
         }
     }
 
-    private suspend fun activeModelSupportsVision(sessionId: String?): Boolean {
-        val config = resolveProviderConfig(sessionId) ?: return false
+    private suspend fun runToolDelegate(
+        delegation: ToolDelegation,
+        runId: String,
+        toolCall: ToolCall,
+        onEvent: suspend (AgentEvent) -> Unit
+    ): ToolRunResult = withContext(Dispatchers.IO) {
+        val live = StringBuilder()
+        var lastEmitMs = 0L
+        val result = pluginHookDispatcher.executeDelegatedTool(
+            delegation, runId, toolCall.id, toolCall.name, JsonObject(toolCall.arguments)
+        ) { chunk ->
+            live.append(chunk).append('\n')
+            if (live.length > LIVE_TAIL_CHARS) live.delete(0, live.length - LIVE_TAIL_CHARS)
+            val now = System.currentTimeMillis()
+            if (now - lastEmitMs >= PROGRESS_INTERVAL_MS) {
+                lastEmitMs = now
+                onEvent(AgentEvent.ToolCallProgress(toolCall.id, toolCall.name, live.toString()))
+            }
+        }
+        val processed = toolOutputStore.process(toolCall.name, toolCall.id, result)
+        ToolRunResult(processed.toTransportString(), processed is ToolResult.Error)
+    }
+
+    private suspend fun activeModelSupportsVision(context: AgentContext): Boolean {
+        val turn = context.turn
+        val config = if (turn?.providerId.isNullOrBlank()) {
+            resolveProviderConfig(context.sessionId)
+        } else {
+            findProviderConfig(turn.providerId!!)?.copy(
+                selectedModel = turn.model?.takeIf { it.isNotBlank() } ?: turn.model.orEmpty()
+            )
+        } ?: return false
         val metadata = modelMetadataService.resolve(config.id, config.type, config.effectiveModel)
         return metadata.supportsVision
     }
@@ -1119,10 +1694,11 @@ class StatefulAgentWorkflow @Inject constructor(
         var callCompleted = false
         var callError: String? = null
         var usage: AIResponse? = null
+        val messages = listOf(AgentMessage.UserMessage(content = request))
         val response = try {
             val resp = provider.complete(
                 systemPrompt = prompt,
-                messages = listOf(AgentMessage.UserMessage(content = request)),
+                messages = messages,
                 tools = emptyList()
             )
             usage = resp
@@ -1136,6 +1712,23 @@ class StatefulAgentWorkflow @Inject constructor(
             throw e
         } finally {
             val durationMillis = (SystemClock.elapsedRealtime() - callStartElapsed).toInt()
+            val status = if (callCompleted) "success" else "error"
+            val resolution = ContextTokenEstimator.resolveUsage(
+                reported = usage,
+                status = status,
+                hasOutputContent = !usage?.content.isNullOrEmpty() ||
+                    !usage?.reasoning.isNullOrEmpty() ||
+                    usage?.toolCalls?.isNotEmpty() == true,
+                estimateInput = { ContextTokenEstimator.estimateRequest(prompt, messages, emptyList(), provider.model) },
+                estimateOutput = {
+                    ContextTokenEstimator.estimateAssistantOutput(
+                        usage?.content.orEmpty(),
+                        usage?.reasoning.orEmpty(),
+                        usage?.toolCalls.orEmpty(),
+                        provider.model
+                    )
+                }
+            )
             runCatching {
                 llmCallRecordDao.insert(
                     LlmCallRecordEntity(
@@ -1143,15 +1736,16 @@ class StatefulAgentWorkflow @Inject constructor(
                         providerId = provider.providerId.ifBlank { null },
                         model = provider.model,
                         kind = "title",
-                        inputTokens = usage?.inputTokens ?: 0,
-                        outputTokens = usage?.outputTokens ?: 0,
+                        inputTokens = resolution.inputTokens,
+                        outputTokens = resolution.outputTokens,
                         cachedInputTokens = usage?.cachedInputTokens ?: 0,
                         cacheCreationTokens = usage?.cacheCreationTokens ?: 0,
                         ttfbMillis = null,
                         durationMillis = durationMillis,
-                        status = if (callCompleted) "success" else "error",
+                        status = status,
                         errorMessage = callError,
                         stopReason = usage?.stopReason,
+                        tokensEstimated = resolution.estimated,
                         createdAt = callStartWall
                     )
                 )
@@ -1264,6 +1858,18 @@ class StatefulAgentWorkflow @Inject constructor(
         else -> "png"
     }
 
+    private fun applyExternalModeChange(context: AgentContext, newMode: AgentMode): AgentContext {
+        val previousMode = context.mode
+        return if (newMode == AgentMode.PLAN) {
+            context.withMode(
+                mode = AgentMode.PLAN,
+                modeBeforePlan = if (previousMode != AgentMode.PLAN) previousMode else context.modeBeforePlan
+            )
+        } else {
+            context.withMode(mode = newMode, modeBeforePlan = null)
+        }
+    }
+
     private fun checkAndUpdateMode(toolCall: ToolCall, isError: Boolean, currentContext: AgentContext): Pair<AgentContext, Boolean> {
         if (toolCall.name == "planMode" && !isError) {
             val action = (toolCall.arguments["action"] as? JsonPrimitive)?.content?.trim()?.lowercase()
@@ -1271,10 +1877,16 @@ class StatefulAgentWorkflow @Inject constructor(
             when (action) {
                 // 进入 PLAN 时记住当前模式；退出时恢复到它（AUTO→PLAN 的规划往返结束后回到 AUTO 而非 BUILD）。
                 "enter" -> if (currentContext.mode != AgentMode.PLAN) {
-                    return currentContext.copy(mode = AgentMode.PLAN, modeBeforePlan = currentContext.mode) to true
+                    return currentContext.withMode(
+                        mode = AgentMode.PLAN,
+                        modeBeforePlan = currentContext.mode
+                    ) to true
                 }
                 "exit" -> if (currentContext.mode == AgentMode.PLAN) {
-                    return currentContext.copy(mode = currentContext.modeBeforePlan ?: AgentMode.BUILD) to true
+                    return currentContext.withMode(
+                        mode = currentContext.modeBeforePlan ?: AgentMode.BUILD,
+                        modeBeforePlan = null
+                    ) to true
                 }
             }
         }
@@ -1352,6 +1964,17 @@ class StatefulAgentWorkflow @Inject constructor(
     }
 
     /** 从回传给模型的 sendFile 结果中剥离宿主本地路径（模型只应看到容器路径）。 */
+    private fun toolResultSuccessData(raw: String): JsonElement? {
+        val obj = runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return null
+        if ((obj["status"] as? JsonPrimitive)?.contentOrNull != "success") return null
+        return obj["data"]
+    }
+
+    private fun replaceToolResultData(raw: String, data: JsonElement): String {
+        val obj = runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return raw
+        return JsonObject(obj.toMutableMap().apply { this["data"] = data }).toString()
+    }
+
     private fun stripAttachments(result: ToolResult): ToolResult {
         val success = result as? ToolResult.Success ?: return result
         val data = success.data as? JsonObject ?: return result
@@ -1372,7 +1995,11 @@ class StatefulAgentWorkflow @Inject constructor(
         arguments: Map<String, JsonElement>,
         argsPreview: String,
         mode: AgentMode,
-        sessionId: String?
+        sessionId: String?,
+        runId: String,
+        scope: String,
+        agentName: String?,
+        excludedPluginId: String? = null
     ): PermissionCheckResult {
         if (tool == null) {
             return PermissionCheckResult(true)
@@ -1402,6 +2029,30 @@ class StatefulAgentWorkflow @Inject constructor(
             ToolPermissionPolicyEngine.Verdict.ALLOW -> PermissionCheckResult(true)
             ToolPermissionPolicyEngine.Verdict.DENY -> PermissionCheckResult(false)
             ToolPermissionPolicyEngine.Verdict.ASK -> {
+                // 模式切换仍由本人确认；高危 ASK（Shizuku、elevate、配置修改、
+                // 删除子代理、危险 rm）同样进入代审核链。
+                if (tool.name != "planMode") {
+                    val review = pluginHookDispatcher.reviewPermission(
+                        runId = runId,
+                        sessionId = sessionId,
+                        mode = mode.name,
+                        scope = scope,
+                        agentName = agentName,
+                        callId = callId,
+                        toolName = tool.name,
+                        arguments = JsonObject(arguments),
+                        excludedPluginId = excludedPluginId
+                    )
+                    when (review.decision) {
+                        PermissionReviewDecision.ALLOW -> return PermissionCheckResult(true)
+                        PermissionReviewDecision.DENY -> return PermissionCheckResult(
+                            approved = false,
+                            denyReason = review.reason ?: "插件代审核拒绝了该工具调用",
+                            errorCode = PLUGIN_REVIEW_DENIED
+                        )
+                        PermissionReviewDecision.PASS -> Unit
+                    }
+                }
                 val base = tool.buildPermissionRequest(callId, arguments, argsPreview)
                 val request = base.copy(
                     title = eval.askTitle ?: base.title,

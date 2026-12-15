@@ -11,11 +11,13 @@ import com.aicode.feature.workspace.domain.FileAccessProvider
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.net.URLDecoder
 import java.nio.file.Paths
 import javax.inject.Inject
+import kotlin.coroutines.CoroutineContext
 
 /**
  * Markdown 预览页（WebView 渲染）的后端：组装渲染 HTML，并为其提供图片资源。
@@ -38,7 +40,7 @@ class MarkdownPreviewViewModel @Inject constructor(
         /** [WebViewAssetLoader] 的默认虚拟 host。 */
         const val ASSET_HOST = "appassets.androidplatform.net"
 
-        private const val ASSET_BASE = "https://$ASSET_HOST/assets/markdown/"
+        private const val ASSET_BASE = "https://$ASSET_HOST/assets/plugin-ui/markdown/"
         private const val LOCAL_PREFIX = "/local/"
         private const val TAG = "MarkdownPreview"
 
@@ -51,16 +53,16 @@ class MarkdownPreviewViewModel @Inject constructor(
     }
 
     private val template: String by lazy {
-        context.assets.open("markdown/preview.html").bufferedReader().use { it.readText() }
+        context.assets.open("plugin-ui/markdown/preview.html").bufferedReader().use { it.readText() }
     }
 
     /** 最近一次渲染使用的深浅色，供 [LocalAssetPathHandler] 渲染跳转到的 Markdown 时沿用。 */
     @Volatile
     private var currentDark: Boolean = false
 
-    val assetLoader: WebViewAssetLoader = WebViewAssetLoader.Builder()
+    fun assetLoader(execution: CoroutineContext): WebViewAssetLoader = WebViewAssetLoader.Builder()
         .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(context))
-        .addPathHandler(LOCAL_PREFIX, LocalAssetPathHandler())
+        .addPathHandler(LOCAL_PREFIX, LocalAssetPathHandler(execution))
         .build()
 
     /** 把 markdown 原文注入模板生成预览 HTML；[dark] 决定套用明/暗两套 GitHub 样式。 */
@@ -83,8 +85,8 @@ class MarkdownPreviewViewModel @Inject constructor(
      * 预览页 baseUrl：以被预览文件所在目录为基准，markdown 里的相对图片路径（如 `docs/a.png`）
      * 会解析到 `/local/<相对工作区根的目录>/docs/a.png`，由 [containerPathOf] 还原成容器路径读取。
      */
-    fun baseUrl(path: String): String {
-        val dir = relativeDirOf(path)
+    suspend fun baseUrl(path: String, execution: CoroutineContext): String {
+        val dir = withContext(execution) { relativeDirOf(path) }
         val encoded = Uri.encode(dir, "/")
         return if (encoded.isEmpty()) {
             "https://$ASSET_HOST$LOCAL_PREFIX"
@@ -125,7 +127,7 @@ class MarkdownPreviewViewModel @Inject constructor(
         }
     }
 
-    private inner class LocalAssetPathHandler : WebViewAssetLoader.PathHandler {
+    private inner class LocalAssetPathHandler(private val execution: CoroutineContext) : WebViewAssetLoader.PathHandler {
         override fun handle(path: String): WebResourceResponse? {
             val containerPath = containerPathOf(path)
             FileLogger.v(TAG, "预览本地资源: $path -> ${containerPath ?: "null"}")
@@ -133,7 +135,7 @@ class MarkdownPreviewViewModel @Inject constructor(
                 FileLogger.w(TAG, "预览资源路径无法解析: $path")
                 return notFound()
             }
-            val bytes = runCatching { fileAccess.readBytes(containerPath) }
+            val bytes = runCatching { runBlocking(execution) { fileAccess.readBytes(containerPath) } }
                 .onFailure { FileLogger.w(TAG, "读取预览资源失败: $containerPath", it) }
                 .getOrNull()
             if (bytes == null) return notFound()

@@ -2,9 +2,11 @@ package com.aicode.feature.agent.presentation
 
 import androidx.compose.runtime.Immutable
 import com.aicode.feature.agent.domain.model.AgentImage
+import com.aicode.feature.agent.domain.model.ChatSession
 import com.aicode.feature.agent.domain.model.GoalStatus
 import com.aicode.feature.agent.domain.provider.RetryErrorInfo
 import com.aicode.feature.workspace.domain.FileEntry
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import kotlinx.serialization.Serializable
 
 /**
@@ -19,6 +21,15 @@ sealed interface FileTreeRoot {
     /** 工作区根：显示名固定为 `workspace`，对应容器路径 `~/workspace`。 */
     data object Workspace : FileTreeRoot {
         override val label: String = "workspace"
+    }
+
+    /**
+     * 用户通过文件树「+」添加的本机文件夹（宿主真实目录）。
+     * 与工作区/容器不同，它不随执行模式变化：远程模式下仍读写当前设备上的目录。
+     */
+    data class LocalFolder(val hostPath: String) : FileTreeRoot {
+        override val label: String =
+            hostPath.trimEnd('/').substringAfterLast('/').ifBlank { hostPath }
     }
 
     /**
@@ -62,7 +73,10 @@ data class BrowseClipboard(
     /** 源条目显示名（UI 提示用）。 */
     val sourceName: String,
     /** 是否剪切（粘贴成功后删除源）。 */
-    val isCut: Boolean
+    val isCut: Boolean,
+    /** 复制/剪切发生时的工作区 ref；切区后旧剪贴板作废。 */
+    val workspaceRef: WorkspaceRef? = null,
+    val workspacePath: String = ""
 )
 
 /** 单轮工作流的最终结果状态（供 [AgentUIState.Result] 使用）。 */
@@ -85,6 +99,16 @@ sealed interface FileBrowseState {
     data class Error(val detail: String?) : FileBrowseState
 }
 
+/** 侧边栏按执行后端的可见工作区分组；[sessions] 为该工作区的根会话。 */
+@Immutable
+data class WorkspaceSessionGroup(
+    val ref: WorkspaceRef,
+    val name: String,
+    val path: String,
+    val available: Boolean = true,
+    val sessions: List<ChatSession> = emptyList()
+)
+
 /** 一条聊天记录搜索命中：会话标题 + 消息片段，供侧边栏结果行展示。 */
 @Immutable
 data class ChatSearchHit(
@@ -93,7 +117,10 @@ data class ChatSearchHit(
     val messageId: String,
     /** 命中词为中心的正文片段（已折叠换行空白，两端按需加省略号）。 */
     val snippet: String,
-    val timestamp: Long
+    val timestamp: Long,
+    /** 命中会话所属工作区；legacy 记录无 ref，只能按 [workspacePath] 匹配。 */
+    val workspaceRef: WorkspaceRef? = null,
+    val workspacePath: String = ""
 )
 
 /** 侧边栏聊天记录搜索状态：当前关键词与命中的扁平结果（按时间倒序）。 */
@@ -124,12 +151,27 @@ data class LlmCallEvent(
 @Immutable
 data class RetryState(val attempt: Int, val maxRetries: Int, val error: RetryErrorInfo? = null)
 
+@Immutable
+data class RequestQueueState(val requestsAhead: Int)
+
 /**
  * 多 Key 自动切换状态（仅用于 UI 实时展示「已切换到第 N/M 个 Key」提示）。
  * 只在切换后重发前短暂存在，重新出内容或本轮结束即清除。
  */
 @Immutable
 data class KeySwitchState(val newIndex: Int, val total: Int)
+
+@Immutable
+data class StreamingAssistantMessage(
+    val sessionId: String,
+    val messageId: String,
+    val content: String = "",
+    val reasoning: String = "",
+    val settled: Boolean = false,
+    val reasoningStartMs: Long? = null,
+    val reasoningEndMs: Long? = null,
+    val persisted: Boolean = false
+)
 
 @Immutable
 data class AgentUIMessage(
@@ -156,7 +198,9 @@ data class AgentUIMessage(
     val inputTokens: Int = 0,
     val outputTokens: Int = 0,
     // 仅 ASSISTANT 消息：本次调用输入中命中服务端缓存的 token 数，气泡下方据此算缓存命中率。
-    val cachedInputTokens: Int = 0
+    val cachedInputTokens: Int = 0,
+    val ttfbMillis: Int? = null,
+    val generationWindowMillis: Int? = null
 )
 
 @Immutable
@@ -167,8 +211,24 @@ data class AgentAttachment(
     val localPath: String,
     val mimeType: String,
     val sizeBytes: Long,
-    val isImage: Boolean
-)
+    val isImage: Boolean,
+    /** 外部会话历史附件：来源键、会话、消息与附件身份；仅用于按用户点击回读，不含路径。 */
+    val externalSourceKey: String? = null,
+    val externalPluginId: String? = null,
+    val externalSessionId: String? = null,
+    val externalMessageId: String? = null,
+    val externalAttachmentId: String? = null,
+    /** 加载该历史卡片时的外部会话选择令牌；会话切换/来源更新后旧卡片失效。 */
+    val externalSelectionToken: String? = null
+) {
+    val hasExternalSource: Boolean
+        get() = !externalSourceKey.isNullOrBlank() &&
+            !externalPluginId.isNullOrBlank() &&
+            !externalSessionId.isNullOrBlank() &&
+            !externalMessageId.isNullOrBlank() &&
+            !externalAttachmentId.isNullOrBlank() &&
+            !externalSelectionToken.isNullOrBlank()
+}
 
 enum class MessageRole {
     USER, ASSISTANT, TOOL
@@ -199,7 +259,9 @@ data class ChatMessagesState(
     val messages: List<AgentUIMessage>,
     val loaded: Boolean,
     val hasMore: Boolean = false,
-    val isLoadingMore: Boolean = false
+    val isLoadingMore: Boolean = false,
+    /** 这批消息对应的分页上限；每次补载完成都会变，哪怕补载的行全被过滤、可见消息数没变。 */
+    val limit: Int = 0
 )
 
 /**

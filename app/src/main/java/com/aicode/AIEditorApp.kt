@@ -5,18 +5,36 @@ import android.app.Application
 import android.app.ApplicationExitInfo
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.ComponentCallbacks2
+import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Process
 import androidx.work.Configuration
 import androidx.hilt.work.HiltWorkerFactory
 import com.aicode.core.net.AppProxy
+import com.aicode.core.ui.ThumbnailCache
 import com.aicode.core.util.AILogger
 import com.aicode.core.util.FileLogger
 import com.aicode.core.util.TombstoneParser
+import com.aicode.feature.agent.presentation.component.trimLatexBitmapMemoryCache
+import com.aicode.feature.editor.domain.lsp.LspCoordinator
+import com.aicode.feature.plugin.presentation.PluginWebViewCache
+import com.aicode.feature.plugin.presentation.PluginWebViewFactory
+import com.aicode.feature.settings.presentation.component.trimSponsorImageMemoryCache
 import net.schmizz.sshj.common.SecurityUtils
+import com.aicode.feature.agent.domain.container.BuiltinDocsSync
 import com.aicode.feature.agent.domain.container.ContainerInstaller
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
+import com.aicode.feature.agent.presentation.run.ExecutionBackendSwitchCoordinator
+import com.aicode.feature.agent.domain.container.RemoteSshConnection
 import com.aicode.feature.agent.domain.mcp.McpManager
+import com.aicode.feature.plugin.domain.PluginManager
+import com.aicode.feature.plugin.runtime.PluginExecutionBackendRegistrar
+import com.aicode.feature.plugin.runtime.PluginHookDispatcher
+import com.aicode.feature.plugin.runtime.PluginObservationEvents
+import com.aicode.feature.plugin.runtime.PluginToolManager
+import com.aicode.feature.plugin.runtime.PluginWorkflowRegistrar
 import com.aicode.feature.settings.data.repository.KeepaliveSettingsRepository
 import com.aicode.feature.settings.data.repository.LanguageSettingsRepository
 import com.aicode.feature.settings.data.repository.LogSettingsRepository
@@ -24,15 +42,21 @@ import com.aicode.feature.settings.data.remote.ModelMetadataService
 import com.aicode.feature.terminal.domain.KeepaliveWorker
 import com.aicode.feature.terminal.domain.TerminalKeepaliveService
 import dagger.hilt.android.HiltAndroidApp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import javax.inject.Inject
 
@@ -41,6 +65,7 @@ class AIEditorApp : Application(), Configuration.Provider {
 
     companion object {
         const val TAG = "AIEditorApp"
+        val processInstanceId: Long = System.nanoTime()
         const val LANG_PREFS = "language_prefs_sync"
         const val LANG_KEY = "language_tag"
         /** 崩溃堆栈经 Intent extra 传递，超出 Binder 上限会抛异常，需截断。 */
@@ -100,7 +125,11 @@ class AIEditorApp : Application(), Configuration.Provider {
         /** 兼容获取当前进程名。 */
         fun getProcessNameCompat(context: android.content.Context): String {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                return Application.getProcessName()
+                // Shizuku 的 shell 进程里 ActivityThread 不是常规初始化，这里可能为 null 或抛异常。
+                runCatching { Application.getProcessName() }
+                    .getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { return it }
             }
             return runCatching {
                 val cmdline = java.io.File("/proc/self/cmdline")
@@ -119,9 +148,44 @@ class AIEditorApp : Application(), Configuration.Provider {
         /** 判断当前进程是否为专门渲染崩溃错误页的子进程。 */
         fun isCrashProcess(context: android.content.Context): Boolean =
             getProcessNameCompat(context).endsWith(":crash")
+
+        /** Shizuku UserService 进程名后缀，与 ShizukuManager 的 processNameSuffix 一致。 */
+        private const val SHIZUKU_USER_SERVICE_SUFFIX = ":shizuku_shell"
+
+        /** 判断当前进程是否为 Shizuku 拉起 UserService 的 shell 进程。 */
+        fun isShizukuUserServiceProcess(context: Context): Boolean {
+            if (getProcessNameCompat(context).endsWith(SHIZUKU_USER_SERVICE_SUFFIX)) return true
+            // 该进程由 app_process 启动，进程名可能只体现在 cmdline 里。
+            return runCatching { File("/proc/self/cmdline").readText() }
+                .getOrDefault("")
+                .contains(SHIZUKU_USER_SERVICE_SUFFIX)
+        }
+
+        /** 采集当前进程堆与 PSS 内存摘要，供崩溃上报及生命周期销毁排查复用。 */
+        fun collectMemorySummary(context: Context): String = runCatching {
+            val runtime = Runtime.getRuntime()
+            val maxMb = runtime.maxMemory() / 1024 / 1024
+            val usedMb = (runtime.totalMemory() - runtime.freeMemory()) / 1024 / 1024
+            val am = context.getSystemService(ACTIVITY_SERVICE) as ActivityManager
+            val pssMb = runCatching {
+                am.getProcessMemoryInfo(intArrayOf(Process.myPid())).firstOrNull()?.totalPss?.toLong()?.div(1024)
+            }.getOrNull()
+            buildString {
+                append("heap ").append(usedMb).append('/').append(maxMb).append("MB")
+                if (pssMb != null) append(", PSS ").append(pssMb).append("MB")
+                append(", memoryClass ").append(am.memoryClass).append("MB")
+                append(", lowRam ").append(am.isLowRamDevice)
+            }
+        }.getOrDefault("unavailable")
     }
 
     override fun attachBaseContext(base: android.content.Context) {
+        if (isShizukuUserServiceProcess(base)) {
+            // Shizuku 的 UserService 进程（shell 侧 app_process）没有主 Looper，也写不了应用私有目录，
+            // 这里任何一步初始化抛异常都会让进程直接退出，客户端只表现为「绑定 Shizuku 服务超时」。
+            super.attachBaseContext(base)
+            return
+        }
         // 最早入口：在任何 Hilt 注入/业务初始化之前就绪日志与崩溃落盘。
         // 启动早期（如 Hilt 注入链实例化 @Singleton 工具）的崩溃若发生在 FileLogger 初始化之前
         // 会不留任何痕迹，故把日志与全局崩溃处理器提到 attachBaseContext 最前。
@@ -160,6 +224,20 @@ class AIEditorApp : Application(), Configuration.Provider {
     @Inject
     lateinit var mcpManager: McpManager
 
+    /** 插件 AI 工具注册器：启动即把生效插件声明的工具同步进 ToolRegistry。 */
+    @Inject
+    lateinit var pluginToolManager: PluginToolManager
+
+    /** 插件启动 hook：派发 app.started，拉起声明该事件的插件进程。 */
+    @Inject
+    lateinit var pluginHookDispatcher: PluginHookDispatcher
+
+    @Inject
+    lateinit var pluginObservations: PluginObservationEvents
+
+    @Inject
+    lateinit var sessionUseCase: com.aicode.feature.agent.domain.session.SessionUseCase
+
     /** MCP 配置仓库：启动即监听 mcp.json 外部直接编辑，改动数秒内刷新列表并触发重连。 */
     @Inject
     lateinit var mcpConfigRepository: com.aicode.feature.agent.domain.mcp.McpConfigRepository
@@ -193,6 +271,9 @@ class AIEditorApp : Application(), Configuration.Provider {
     @Inject
     lateinit var executionModeRepository: com.aicode.feature.settings.data.repository.ExecutionModeRepository
 
+    @Inject
+    lateinit var containerSettingsRepository: com.aicode.feature.settings.data.repository.ContainerSettingsRepository
+
     /** 应用语言偏好仓库：持久化用户选择的语言，供 attachBaseContext 同步读取。 */
     @Inject
     lateinit var languageSettings: LanguageSettingsRepository
@@ -200,6 +281,33 @@ class AIEditorApp : Application(), Configuration.Provider {
     /** 执行模式同步缓存：启动时从 DataStore 读首帧注入 DI。 */
     @Inject
     lateinit var executionModeHolder: com.aicode.feature.settings.data.repository.ExecutionModeHolder
+
+    /** 全局执行后端注册表：维护内置与插件动态注册的执行后端及当前激活项。 */
+    @Inject
+    lateinit var executionBackendRegistry: ExecutionBackendRegistry
+
+    /** 插件执行后端注册器：负责将已激活插件声明的执行后端同步到注册表。 */
+    @Inject
+    lateinit var pluginExecutionBackendRegistrar: PluginExecutionBackendRegistrar
+
+    @Inject
+    lateinit var executionBackendSwitchCoordinator: ExecutionBackendSwitchCoordinator
+
+    /** 插件工作流注册器：负责将已激活插件声明的工作流同步到注册表。 */
+    @Inject
+    lateinit var pluginWorkflowRegistrar: PluginWorkflowRegistrar
+
+    /** 插件外部会话服务：负责同步已激活插件声明的外部会话源到内存存储。 */
+    @Inject
+    lateinit var externalSessionService: com.aicode.feature.plugin.runtime.ExternalSessionService
+
+    /** 插件管理器：用于监听插件启停、安装与卸载变化并同步执行后端。 */
+    @Inject
+    lateinit var pluginManager: PluginManager
+
+    /** 本地 LSP 会话编排：低内存时才解析；正常会话生命周期由编辑器持有。 */
+    @Inject
+    lateinit var lspCoordinator: dagger.Lazy<LspCoordinator>
 
     /** 远程 SSH 连接管理器：远程模式下启动即用配置建立连接。 */
     @Inject
@@ -236,8 +344,20 @@ class AIEditorApp : Application(), Configuration.Provider {
     @Inject
     lateinit var providerProxyRegistry: com.aicode.feature.settings.data.repository.ProviderProxyRegistry
 
+    /** 进程级 AI 执行器：启动即接管运行态与订阅，Activity 被回收后任务继续。 */
+    @Inject
+    lateinit var agentRunManager: com.aicode.feature.agent.presentation.run.AgentRunManager
+
     /** 长驻作用域：持续把持久化的日志等级同步到 FileLogger。 */
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val docsSnapshotMutex = Mutex()
+    private var docsSnapshot: BuiltinDocsSync.Snapshot? = null
+    private val docsSyncLock = Any()
+    private var docsSyncJob: Job? = null
+    private var docsSyncTarget: RemoteSshConnection.DocsSyncTarget? = null
+    private val sshKeepaliveLock = Any()
+    @Volatile
+    private var sshKeepaliveHeld = false
 
     override fun onCreate() {
         if (isCrashProcess(this)) {
@@ -246,7 +366,14 @@ class AIEditorApp : Application(), Configuration.Provider {
             // 也坚决不启动主进程业务协程、数据库访问或常驻服务，使错误页拥有纯净轻量的渲染环境。
             return
         }
+        if (isShizukuUserServiceProcess(this)) {
+            // Shizuku 在 shell（uid 2000）进程里实例化本 Application 后才拉起 UserService。
+            // 该进程没有主 Looper、也访问不到应用私有目录，跑完整初始化会直接把 UserService 弄挂，
+            // 客户端只表现为「绑定 Shizuku 服务超时」。UserService 自身只用 ProcessBuilder，不需要这些初始化。
+            return
+        }
         super.onCreate()
+        agentRunManager.start()
         logDeviceInfo()
         // 补记 Java 未捕获异常处理器覆盖不到的异常退出（native 崩溃 / ANR / 低内存被杀 / 被信号杀死）。
         appScope.launch { reportAbnormalExits() }
@@ -305,42 +432,113 @@ class AIEditorApp : Application(), Configuration.Provider {
         }
         // 启动即加载持久化等级，并随设置页改动实时生效（唯一同步点）。
         appScope.launch {
-            logSettings.levelFlow.collectLatest { FileLogger.setMinLevel(it) }
+            logSettings.levelFlow.collectLatest {
+                FileLogger.setMinLevel(it)
+                AILogger.setMinLevel(it)
+            }
         }
-        // 启动即同步从 DataStore 读首帧执行模式缓存到 ExecutionModeHolder，供 DI @Provides 同步读取。
-        // 异步读首帧模式写入 ExecutionModeHolder。委托层（DelegatingCommandEngine/DelegatingFileAccess）
-        // 每次方法调用时才按 holder.currentMode() 转发，不依赖注入时机，故 holder 晚几毫秒写入无妨——
-        // 首次命令/文件操作一定在 UI 启动之后，那时 holder 早已就绪。
-        // SSH 连接放后台，失败不阻塞 UI（连接失败时首次命令会触发 ensureInstalled 重试）。
+        // 启动时先同步已安装插件声明的执行后端，再从 DataStore 恢复上次激活的后端 ID
+        //（ExecutionModeHolder 会跟随 ExecutionBackendRegistry.activeBackendId 自动同步）。
+        // 之后持续监听插件启停/安装/卸载变化，刷新后端列表并在当前后端失效回退时回写持久化。
         appScope.launch {
-            val mode = executionModeRepository.executionModeFlow.first()
-            executionModeHolder.setMode(mode)
+            pluginExecutionBackendRegistrar.syncAll()
+            val savedBackendId = executionModeRepository.activeBackendIdFlow.first()
+            val applied = executionBackendRegistry.setActiveBackend(savedBackendId)
+            if (!applied) {
+                executionModeRepository.setActiveBackendId(executionBackendRegistry.currentBackend().id)
+            }
+            pluginManager.plugins.drop(1).collect {
+                val activeBefore = executionBackendRegistry.currentBackend()
+                pluginExecutionBackendRegistrar.syncAll { backend ->
+                    executionBackendSwitchCoordinator.cleanup(backend)
+                }
+                val activeAfter = executionBackendRegistry.currentBackend()
+                if (activeBefore.id != activeAfter.id) {
+                    executionModeRepository.setActiveBackendId(activeAfter.id)
+                }
+            }
         }
-        // 当前激活 profile 的连接配置变化（编辑连接/编辑 profile/切 profile/切模式）即重连，改连接即时生效。
+        // 启动时同步已安装插件声明的工作流与外部会话源，并持续监听插件启停/安装/卸载变化。
+        appScope.launch {
+            pluginWorkflowRegistrar.syncAll()
+            externalSessionService.syncDeclaredSources()
+            pluginManager.plugins.drop(1).collect {
+                pluginWorkflowRegistrar.syncAll()
+                externalSessionService.syncDeclaredSources()
+            }
+        }
+        appScope.launch {
+            containerSettingsRepository.activeProfileFlow.distinctUntilChanged().collect { profile ->
+                if (profile.mode == com.aicode.feature.settings.data.repository.ExecutionMode.LOCAL_PROOT) {
+                    executionBackendRegistry.updateBuiltinInstance(
+                        ExecutionBackendRegistry.BUILTIN_LOCAL_PROOT_ID,
+                        profile.id
+                    )
+                    executionBackendRegistry.refreshBuiltinInstance(
+                        ExecutionBackendRegistry.BUILTIN_LOCAL_PROOT_ID
+                    )
+                }
+            }
+        }
+        // 仅内置远程 SSH 后端需要监督 SSH 连接并在连接后同步内置文档与 assets；
+        // 其余后端（本地 PRoot 或插件执行后端）停掉 SSH 监督并断开残留连接。
         appScope.launch {
             combine(
                 activeRemoteConnectionResolver.activeConfigFlow,
-                executionModeHolder.mode
-            ) { config, mode -> config to mode }.collect { (config, mode) ->
-                if (mode != com.aicode.feature.settings.data.repository.ExecutionMode.REMOTE_SSH) {
+                executionBackendRegistry.activeBackend.map {
+                    it.id == ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID
+                }.distinctUntilChanged(),
+                containerSettingsRepository.activeProfileIdFlow
+            ) { config, isRemoteSsh, profileId -> Triple(config, isRemoteSsh, profileId) }
+                .collectLatest { (config, isRemoteSsh, profileId) ->
+                if (!isRemoteSsh) {
+                    cancelDocsSync()
                     remoteSshConnection.stopSupervisor()
                     remoteTerminalSessionManager.tabs.value.map { it.id }.forEach {
                         remoteTerminalSessionManager.closeTab(it)
                     }
                     withContext(Dispatchers.IO) { remoteSshConnection.disconnect() }
-                    return@collect
+                    return@collectLatest
                 }
-                if (config == null) return@collect
+                val remoteIdentity = config?.let {
+                    listOf(profileId, it.host, it.port.toString(), it.username, it.remoteWorkspacePath).joinToString("\u0000")
+                } ?: "unconfigured:$profileId"
+                val targetInstanceId = "${ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID}:$remoteIdentity"
+                if (config != remoteSshConnection.config ||
+                    executionBackendRegistry.currentBackend().instanceId != targetInstanceId
+                ) {
+                    if (remoteSshConnection.config != null) {
+                        executionBackendSwitchCoordinator.cleanup(executionBackendRegistry.currentBackend())
+                        executionBackendRegistry.refreshBuiltinInstance(
+                            ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID
+                        )
+                    }
+                    cancelDocsSync()
+                    remoteSshConnection.stopSupervisor()
+                    withContext(Dispatchers.IO) { remoteSshConnection.disconnect() }
+                }
+                executionBackendRegistry.updateBuiltinInstance(
+                    ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID,
+                    remoteIdentity
+                )
+                if (config == null) {
+                    cancelDocsSync()
+                    return@collectLatest
+                }
+                if (!remoteSshConnection.isConnected()) cancelDocsSync()
                 remoteSshConnection.startSupervisor(appScope) {
-                    if (executionModeHolder.currentMode() != com.aicode.feature.settings.data.repository.ExecutionMode.REMOTE_SSH) {
+                    if (executionBackendRegistry.currentBackend().id != ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID) {
                         return@startSupervisor
                     }
-                    runCatching { workspaceRepository.initialize() }
-                        .onFailure { FileLogger.w(TAG, "SSH 重连后重新加载工作区失败", it) }
+                    runCatching { workspaceRepository.refreshAvailability() }
+                        .onFailure { FileLogger.w(TAG, "SSH 重连后刷新工作区失败", it) }
                     syncDocsToRemote()
                     releaseBuiltinAssetsToRemote()
                 }
-                if (config == remoteSshConnection.config && remoteSshConnection.isConnected()) return@collect
+                if (config == remoteSshConnection.config && remoteSshConnection.isConnected()) {
+                    syncDocsToRemote()
+                    return@collectLatest
+                }
                 runCatching {
                     remoteSshConnection.connect(config)
                     // 连接成功后同步内置文档到远程 ~/.aicode/docs/，供 AI 查阅。
@@ -369,36 +567,48 @@ class AIEditorApp : Application(), Configuration.Provider {
             }
         }
         // 网络恢复或切换链路时立即重连 SSH，不等 supervisor 轮询（并带动远端工作区刷新）。
+        // 网络切换的瞬间先中断旧网络上的在途建连；SharedFlow 事件只负责随后重连。
+        networkConnectivityObserver.onNetworkChanged = {
+            remoteSshConnection.cancelInFlightConnect()
+        }
         appScope.launch {
-            networkConnectivityObserver.recovered.collect {
+            // 用 collectLatest：网络再次变化时立即取消上一次重连块，先中断卡在旧网络上的建连。
+            networkConnectivityObserver.recovered.collectLatest {
+                remoteSshConnection.cancelInFlightConnect()
                 runCatching { remoteSshConnection.tryReconnectIfDisconnected() }
-                    .onFailure { FileLogger.w(TAG, "网络恢复后重连 SSH 失败", it) }
+                    .onFailure { error ->
+                        if (error !is CancellationException) {
+                            FileLogger.w(TAG, "网络恢复后重连 SSH 失败", error)
+                        }
+                    }
             }
         }
         // 远程 SSH 连接期间维持前台服务：否则远程模式下的空闲会话切后台会被冻结、连接被切断。
         // 用会话计数（而非用户常驻开关）表达，连接断开即释放，不影响用户对保活开关的选择。
         appScope.launch {
-            var held = false
-            remoteSshConnection.connectionState.collect { state ->
-                val connected = state == com.aicode.feature.agent.domain.container.ConnectionState.CONNECTED
-                if (connected && !held) {
-                    TerminalKeepaliveService.startSession(this@AIEditorApp)
-                    held = true
-                } else if (!connected && held) {
-                    TerminalKeepaliveService.stopSession(this@AIEditorApp)
-                    held = false
-                }
+            remoteSshConnection.connectionState.collect {
+                syncSshKeepalive()
             }
         }
         // 连接已配置的 MCP server，把其工具注册进 ToolRegistry（内部自有 scope，失败不影响启动）。
         mcpManager.start()
+        // 插件 AI 工具：设备支持 JS 运行时后，把生效插件声明的工具注册进同一个 ToolRegistry。
+        pluginToolManager.start(appScope)
+        pluginHookDispatcher.startObserving(appScope, pluginObservations, workspaceRepository, sessionUseCase)
+        // 插件启动事件：声明 app.started 的插件在此拉起进程；runtime.resident 的进程不参与空闲回收。
+        appScope.launch {
+            val appVersion = runCatching {
+                packageManager.getPackageInfo(packageName, 0).versionName
+            }.getOrNull().orEmpty()
+            pluginHookDispatcher.dispatchAppStarted(appVersion)
+        }
         // 权限规则由 App 启动即常驻订阅（AI 评估随时要读到最新规则）；MCP 配置与技能列表
         // 改由各自消费方（McpManager / 设置页）按需订阅，无需在这里拉起。
         appScope.launch { permissionRulesRepository.startWatching() }
-        // 持续同步工作区模式缓存，崩溃时随报告带出
+        // 持续同步工作区后端缓存，崩溃时随报告带出
         appScope.launch {
-            executionModeRepository.executionModeFlow.collect { mode ->
-                currentWorkspaceMode = mode.name
+            executionBackendRegistry.activeBackend.collect { backend ->
+                currentWorkspaceMode = backend.id
             }
         }
         // 主进程健康启动 10 秒后，自动清零连续崩溃计数与错误页显示标志，恢复健康状态
@@ -410,6 +620,54 @@ class AIEditorApp : Application(), Configuration.Provider {
         // MainActivity 继承 ComponentActivity（非 AppCompatActivity），
         // AppCompatDelegate.setApplicationLocales 的自动 recreate 不生效，
         // 且两者同时设置 locale 会竞争导致偶发语言错乱。
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (isCrashProcess(this)) return
+        val lowMemoryPressure = level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+            level in ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW..ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        val uiHidden = level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+        if (!lowMemoryPressure && !uiHidden) return
+
+        PluginWebViewCache.trimIdle()
+        PluginWebViewFactory.clearResourceCache()
+        ThumbnailCache.trim(clearAll = lowMemoryPressure)
+        trimLatexBitmapMemoryCache(clearAll = lowMemoryPressure)
+        trimSponsorImageMemoryCache(clearAll = lowMemoryPressure)
+        if (lowMemoryPressure) {
+            lspCoordinator.get().onLowMemory()
+            FileLogger.i(TAG, "onTrimMemory level=$level, mem=${collectMemorySummary(this)}")
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        if (isCrashProcess(this)) return
+        PluginWebViewCache.trimIdle()
+        PluginWebViewFactory.clearResourceCache()
+        ThumbnailCache.trim(clearAll = true)
+        trimLatexBitmapMemoryCache(clearAll = true)
+        trimSponsorImageMemoryCache(clearAll = true)
+        lspCoordinator.get().onLowMemory()
+        FileLogger.i(TAG, "onLowMemory, mem=${collectMemorySummary(this)}")
+    }
+
+    /** 根据当前 SSH 连接态同步保活会话计数；后台重连被系统限制时保留未持有态，待回到前台补登记。 */
+    internal fun syncSshKeepalive() {
+        val connected = remoteSshConnection.connectionState.value ==
+            com.aicode.feature.agent.domain.container.ConnectionState.CONNECTED
+        synchronized(sshKeepaliveLock) {
+            if (connected && !sshKeepaliveHeld) {
+                if (TerminalKeepaliveService.startSession(this)) {
+                    sshKeepaliveHeld = true
+                }
+            } else if (!connected && sshKeepaliveHeld) {
+                TerminalKeepaliveService.stopSession(this)
+                sshKeepaliveHeld = false
+            }
+        }
     }
 
     /** 记录设备/版本信息：用户报「某系统版本上容器起不来」时，日志里得先有系统与 ABI 上下文。 */
@@ -432,17 +690,42 @@ class AIEditorApp : Application(), Configuration.Provider {
             .setWorkerFactory(workerFactory)
             .build()
 
-    /**
-     * 读取 assets/docs 下所有内置文档（含 guide/ advanced/ 等分类子目录），通过 SSH exec 同步到远程 ~/.aicode/docs/。
-     * 远程模式下 AI 查阅 ~/.aicode/docs/ 的设置说明文档时，需要这些文件存在于远程服务器。
-     * 连接成功与重连成功后调用，保证远程文档随 App 升级更新。失败仅记日志，不阻断流程。
-     */
-    private suspend fun syncDocsToRemote() {
-        runCatching {
-            val docs = linkedMapOf<String, String>()
-            collectAssetDocs("docs", "", docs)
-            remoteSshConnection.uploadDocs(docs)
-        }.onFailure { FileLogger.w(TAG, "同步内置文档到远程失败", it) }
+    private fun syncDocsToRemote() {
+        val target = remoteSshConnection.captureDocsSyncTarget() ?: return
+        synchronized(docsSyncLock) {
+            if (docsSyncJob?.isActive == true && docsSyncTarget?.sameConnection(target) == true) return
+            docsSyncJob?.cancel()
+            docsSyncTarget = target
+            docsSyncJob = appScope.launch {
+                try {
+                    val snapshot = cachedDocsSnapshot()
+                    if (executionBackendRegistry.currentBackend().id == ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID) {
+                        remoteSshConnection.uploadDocs(snapshot, target)
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    FileLogger.w(TAG, "同步内置文档到远程失败", error)
+                }
+            }
+        }
+    }
+
+    private fun cancelDocsSync() {
+        synchronized(docsSyncLock) {
+            docsSyncJob?.cancel()
+            docsSyncTarget = null
+        }
+    }
+
+    private suspend fun cachedDocsSnapshot(): BuiltinDocsSync.Snapshot = withContext(Dispatchers.IO) {
+        docsSnapshotMutex.withLock {
+            docsSnapshot ?: run {
+                val docs = linkedMapOf<String, String>()
+                collectAssetDocs("docs", "", docs)
+                BuiltinDocsSync.snapshot(docs).also { docsSnapshot = it }
+            }
+        }
     }
 
     /**
@@ -470,10 +753,9 @@ class AIEditorApp : Application(), Configuration.Provider {
         for (entry in entries) {
             val assetPath = "$assetDir/$entry"
             val relativePath = if (relativePrefix.isEmpty()) entry else "$relativePrefix/$entry"
-            try {
-                out[relativePath] = assets.open(assetPath).bufferedReader().use { it.readText() }
-            } catch (e: java.io.IOException) {
-                // 目录项：assets.open 对目录抛 IOException，递归处理
+            if (entry.endsWith(".md")) {
+                out[relativePath] = assets.open(assetPath).bufferedReader(Charsets.UTF_8).use { it.readText() }
+            } else {
                 collectAssetDocs(assetPath, relativePath, out)
             }
         }
@@ -725,21 +1007,7 @@ class AIEditorApp : Application(), Configuration.Provider {
      * 崩溃进程的内存快照，随报告带出。必须在主进程采集——错误页跑在 :crash 独立进程，
      * 在那里读到的只是汇报进程的堆，对定位 OOM 无意义。
      */
-    private fun memorySummary(): String = runCatching {
-        val runtime = Runtime.getRuntime()
-        val maxMb = runtime.maxMemory() / 1024 / 1024
-        val usedMb = (runtime.totalMemory() - runtime.freeMemory()) / 1024 / 1024
-        val am = getSystemService(ACTIVITY_SERVICE) as ActivityManager
-        val pssMb = runCatching {
-            am.getProcessMemoryInfo(intArrayOf(Process.myPid())).firstOrNull()?.totalPss?.toLong()?.div(1024)
-        }.getOrNull()
-        buildString {
-            append("heap ").append(usedMb).append('/').append(maxMb).append("MB")
-            if (pssMb != null) append(", PSS ").append(pssMb).append("MB")
-            append(", memoryClass ").append(am.memoryClass).append("MB")
-            append(", lowRam ").append(am.isLowRamDevice)
-        }
-    }.getOrDefault("unavailable")
+    private fun memorySummary(): String = collectMemorySummary(this)
 
     private fun stackTraceOf(throwable: Throwable): String {
         val sw = java.io.StringWriter()
@@ -797,6 +1065,17 @@ class AIEditorApp : Application(), Configuration.Provider {
                 setShowBadge(false)
             }
             notificationManager.createNotificationChannel(approvalChannel)
+
+            // 插件通知：由插件进程通过 host.notify 发起，默认优先级，可单独关闭。
+            val pluginChannel = NotificationChannel(
+                "plugin_events",
+                getString(R.string.notification_channel_plugin_events),
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                description = getString(R.string.notification_channel_plugin_events_desc)
+                setShowBadge(true)
+            }
+            notificationManager.createNotificationChannel(pluginChannel)
         }
     }
 }

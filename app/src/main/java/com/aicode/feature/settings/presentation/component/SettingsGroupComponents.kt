@@ -40,13 +40,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aicode.R
 import com.aicode.core.theme.Spacing
+import com.aicode.core.theme.ThemeIcon
+import com.aicode.core.theme.ThemeIconRole
 import com.aicode.core.theme.semanticColors
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.ChevronRight
 import compose.icons.feathericons.Search
 
 /**
- * 设置页分组组件：浅灰背景 + 白色分组圆角卡片 + 组内缩进分隔线 + 黑色线条图标。
+ * 设置页分组组件：浅灰背景 + 白色分组圆角卡片 + 组内缩进分隔线 + 线条图标。
  *
  * 用法：
  * ```
@@ -127,32 +129,24 @@ internal fun SettingsGroup(
 }
 
 /**
- * [SettingsGroup] 的 LazyColumn 版：逐项绘制卡片背景，首项圆上角、末项圆下角，项间自动补分隔线。
+ * [SettingsGroup] 的 LazyColumn 版：逐行绘制独立圆角卡片背景，行间距由 LazyColumn 的
+ * verticalArrangement 控制。
  *
  * 技能 / 子代理这类列表条目数不可控（项目里可能有上百个），必须走 LazyColumn 逐项虚拟化，
- * 只组合可见行；卡片外观靠这里的首尾圆角拼出来，视觉与 [SettingsGroup] 一致。
+ * 只组合可见行；每行都是四角圆角的独立卡片，视觉与供应商等设置列表一致。
  */
 @Composable
 internal fun LazyGroupItem(
-    index: Int,
-    lastIndex: Int,
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit
 ) {
-    val shape = RoundedCornerShape(
-        topStart = if (index == 0) 14.dp else 0.dp,
-        topEnd = if (index == 0) 14.dp else 0.dp,
-        bottomStart = if (index == lastIndex) 14.dp else 0.dp,
-        bottomEnd = if (index == lastIndex) 14.dp else 0.dp
-    )
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(shape)
+            .clip(RoundedCornerShape(14.dp))
             .background(MaterialTheme.semanticColors.cardSurface)
     ) {
         content()
-        if (index != lastIndex) SettingsDivider()
     }
 }
 
@@ -171,7 +165,8 @@ internal fun SettingsRow(
     trailing: (@Composable RowScope.() -> Unit)? = null,
     subtitle: String? = null,
     enabled: Boolean = true,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    iconKey: String? = null
 ) {
     val baseModifier = modifier
         .fillMaxWidth()
@@ -182,12 +177,24 @@ internal fun SettingsRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         if (icon != null) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.size(16.dp)
-            )
+            val tint = MaterialTheme.colorScheme.onSurfaceVariant
+            val iconModifier = Modifier.size(16.dp)
+            if (iconKey != null) {
+                ThemeIcon(
+                    key = iconKey,
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = tint,
+                    modifier = iconModifier
+                )
+            } else {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = tint,
+                    modifier = iconModifier
+                )
+            }
             Spacer(Modifier.width(Spacing.md))
         }
         Column(modifier = Modifier.weight(1f)) {
@@ -236,13 +243,15 @@ internal fun ModelSearchField(
     onQueryChange: (String) -> Unit,
     placeholder: String,
     modifier: Modifier = Modifier,
+    containerColor: Color = MaterialTheme.semanticColors.capsuleSurface,
+    placeholderColor: Color = MaterialTheme.semanticColors.subtleText,
+    iconKey: String? = null,
     trailing: (@Composable () -> Unit)? = null
 ) {
-    val isLight = settingsLightMode()
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(50),
-        color = MaterialTheme.semanticColors.capsuleSurface
+        color = containerColor
     ) {
         Row(
             // 行高固定：尾部控件（清除按钮的 IconButton 自带 48dp 最小触摸目标）比正文行高更高，
@@ -252,19 +261,30 @@ internal fun ModelSearchField(
                 .padding(horizontal = Spacing.md),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(
-                FeatherIcons.Search,
-                contentDescription = null,
-                tint = MaterialTheme.semanticColors.subtleText,
-                modifier = Modifier.size(18.dp)
-            )
+            if (iconKey != null) {
+                ThemeIcon(
+                    key = iconKey,
+                    imageVector = FeatherIcons.Search,
+                    contentDescription = null,
+                    tint = placeholderColor,
+                    modifier = Modifier.size(18.dp),
+                    role = ThemeIconRole.MUTED
+                )
+            } else {
+                Icon(
+                    imageVector = FeatherIcons.Search,
+                    contentDescription = null,
+                    tint = placeholderColor,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
             Spacer(Modifier.width(Spacing.sm))
             Box(modifier = Modifier.weight(1f)) {
                 if (query.isEmpty()) {
                     Text(
                         text = placeholder,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.semanticColors.subtleText,
+                        color = placeholderColor,
                         maxLines = 1
                     )
                 }

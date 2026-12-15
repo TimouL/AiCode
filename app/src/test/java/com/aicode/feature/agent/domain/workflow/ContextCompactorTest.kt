@@ -3,6 +3,7 @@ package com.aicode.feature.agent.domain.workflow
 import com.aicode.feature.agent.data.local.dao.AgentMessageDao
 import com.aicode.feature.agent.data.local.dao.LlmCallRecordDao
 import com.aicode.feature.agent.data.local.entity.AgentMessageEntity
+import com.aicode.feature.agent.data.local.entity.LlmCallRecordEntity
 import com.aicode.feature.agent.domain.model.AgentImage
 import com.aicode.feature.agent.domain.model.AgentMessage
 import com.aicode.feature.agent.domain.prompt.SystemPromptProvider
@@ -151,6 +152,19 @@ class ContextCompactorTest {
     }
 
     @Test
+    fun skipsWhenFixedOverheadMakesCompactionUseless() = runTest {
+        prepare(30_000)
+        // 预算 27k、触发线 90% = 24.3k：系统提示词估算 ~25k，历史再怎么压也降不到触发线以下。
+        val original = history()
+        val events = mutableListOf<AgentEvent>()
+        val result = compactor.compactIfNeeded(original, provider, systemPrompt = "汉".repeat(25_000),
+            currentInputTokens = 25_000, onEvent = { events.add(it) })
+        assertFalse(result.compacted)
+        assertTrue(events.none { it is AgentEvent.CompactionStarted })
+        coVerify(exactly = 0) { provider.complete(any(), any(), any(), any()) }
+    }
+
+    @Test
     fun invalidResponsesDoNotCommitAndCountFailedCalls() = runTest {
         prepare()
         for (response in listOf(AIResponse(""), AIResponse("partial", stopReason = "length"), AIResponse("blocked", stopReason = "refusal"))) {
@@ -161,7 +175,19 @@ class ContextCompactorTest {
             assertSame(original, result.messages)
         }
         coVerify(exactly = 3) { records.insert(match { it.status == "error" }) }
-        coVerify(exactly = 0) { dao.commitCompaction(any(), any(), any(), any()) }
+        coVerify(exactly = 0) { dao.commitCompaction(any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun missingUsageFallsBackToLocalEstimate() = runTest {
+        prepare()
+        val inserted = mutableListOf<LlmCallRecordEntity>()
+        coEvery { records.insert(capture(inserted)) } returns Unit
+        val result = compactor.compactIfNeeded(history(), provider, force = true)
+        assertTrue(result.compacted)
+        assertTrue(inserted.isNotEmpty())
+        assertTrue(inserted.all { it.tokensEstimated })
+        assertTrue(inserted.all { it.inputTokens > 0 && it.outputTokens > 0 })
     }
 
     @Test
@@ -172,13 +198,13 @@ class ContextCompactorTest {
         assertFalse(result.compacted)
         assertSame(original, result.messages)
         coVerify(atMost = 32) { provider.complete(any(), any(), any(), any()) }
-        coVerify(exactly = 0) { dao.commitCompaction(any(), any(), any(), any()) }
+        coVerify(exactly = 0) { dao.commitCompaction(any(), any(), any(), any(), any()) }
     }
 
     @Test
     fun missingPersistedAnchorFailsBeforeSummaryCall() = runTest {
         prepare()
-        coEvery { dao.getMessagesBySessionOnce("session") } returns emptyList()
+        coEvery { dao.getCompactionCandidates("session") } returns emptyList()
         val original = history()
         assertSame(original, compactor.compactIfNeeded(original, provider, sessionId = "session", force = true).messages)
         coVerify(exactly = 0) { provider.complete(any(), any(), any(), any()) }
@@ -188,15 +214,19 @@ class ContextCompactorTest {
     fun commitUsesHeadIdsAndCompactionTriggerTimestamp() = runTest {
         prepare()
         every { persistence.nextTimestamp() } returnsMany listOf(300L, 301L)
-        coEvery { dao.getMessagesBySessionOnce("session") } returns listOf(
+        val expectedHistory = listOf(
             AgentMessageEntity(id = "old", sessionId = "session", role = "USER", content = "history", timestamp = 50),
             AgentMessageEntity(id = "answer", sessionId = "session", role = "ASSISTANT", content = "done", timestamp = 200),
-            AgentMessageEntity(id = "goal", sessionId = "session", role = "USER", content = "goal", timestamp = 100)
+            AgentMessageEntity(id = "goal", sessionId = "session", role = "USER", content = "goal", timestamp = 250)
         )
+        coEvery { dao.getCompactionCandidates("session") } returns expectedHistory
         val result = compactor.compactIfNeeded(history(), provider, sessionId = "session", force = true)
         assertTrue(result.compacted)
         coVerify(exactly = 1) {
-            dao.commitCompaction("session", listOf("old"), match { it.map { row -> row.timestamp } == listOf(300L, 301L) }, any())
+            dao.commitCompaction(
+                "session", listOf("old"), match { it.map { row -> row.timestamp } == listOf(300L, 301L) },
+                any(), expectedHistory
+            )
         }
         coVerify(exactly = 1) { persistence.invalidateHistory("session") }
     }
@@ -226,15 +256,16 @@ class ContextCompactorTest {
     @Test
     fun transactionFailureReturnsOriginal() = runTest {
         prepare()
-        coEvery { dao.getMessagesBySessionOnce("session") } returns listOf(
+        coEvery { dao.getCompactionCandidates("session") } returns listOf(
             AgentMessageEntity(id = "old", sessionId = "session", role = "USER", content = "history", timestamp = 50),
             AgentMessageEntity(id = "goal", sessionId = "session", role = "USER", content = "goal", timestamp = 100)
         )
-        coEvery { dao.commitCompaction(any(), any(), any(), any()) } throws IllegalStateException("transaction failed")
+        coEvery { dao.commitCompaction(any(), any(), any(), any(), any()) } throws IllegalStateException("transaction failed")
         val original = history()
         val result = compactor.compactIfNeeded(original, provider, sessionId = "session", force = true)
         assertFalse(result.compacted)
         assertSame(original, result.messages)
+        coVerify(exactly = 1) { dao.commitCompaction(any(), any(), any(), any(), any()) }
         coVerify(exactly = 0) { persistence.invalidateHistory(any()) }
     }
 

@@ -44,7 +44,8 @@ data class ToolParameter(
     /**
      * 当 [type] 为 [ParameterType.ARRAY] 时，描述数组元素的 JSON Schema（原样并入
      * function-calling 的 items 字段）。例如元素是对象时传
-     * `{"type":"object","properties":{...},"required":[...]}`。为空则不输出 items。
+     * `{"type":"object","properties":{...},"required":[...]}`。为空则兜底为字符串数组 schema
+     * 以满足 Gemini / OpenAPI 对 array 必须有 items 字段的要求。
      */
     val itemsSchema: Map<String, Any>? = null
 )
@@ -88,8 +89,21 @@ data class PendingToolPermission(
     val rememberablePatterns: List<String> = emptyList(),
     val rememberDisabledReason: String? = null,
     /** 发起该授权请求的会话 id。多会话并行时用于在 UI 上区分弹窗归属、点亮侧边栏等待授权指示。 */
-    val sessionId: String = ""
-)
+    val sessionId: String = "",
+    /**
+     * 发起方：[ORIGIN_CHAT] 为聊天页 Agent 循环，[ORIGIN_PLUGIN] 为插件工具调用。
+     * 插件发起的请求不进入聊天页弹窗队列，只通过插件侧的 pending/resolve 处理。
+     */
+    val origin: String = ORIGIN_CHAT,
+    val pluginId: String? = null,
+    val pluginName: String? = null
+) {
+    companion object {
+        const val ORIGIN_CHAT = "chat"
+        const val ORIGIN_PLUGIN = "plugin"
+        const val ORIGIN_PLUGIN_PERMISSION = "plugin_permission"
+    }
+}
 
 abstract class AgentTool {
     abstract val name: String
@@ -137,7 +151,9 @@ abstract class AgentTool {
             prop["type"] = param.type.name.lowercase()
             prop["description"] = param.description
             param.enum?.let { prop["enum"] = it }
-            if (param.type == ParameterType.ARRAY) param.itemsSchema?.let { prop["items"] = it }
+            if (param.type == ParameterType.ARRAY) {
+                prop["items"] = param.itemsSchema ?: mapOf("type" to "string")
+            }
             properties[key] = prop
             if (param.required) required.add(key)
         }

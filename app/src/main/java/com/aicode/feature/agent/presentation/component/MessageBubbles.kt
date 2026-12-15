@@ -96,7 +96,8 @@ private data class AgentTurn(
 internal data class TurnUsage(
     val inputTokens: Int = 0,
     val outputTokens: Int = 0,
-    val cachedInputTokens: Int = 0
+    val cachedInputTokens: Int = 0,
+    val outputTokensPerSecond: Int? = null
 )
 
 /**
@@ -164,11 +165,24 @@ internal fun computeTurnUsage(
     messages: List<AgentUIMessage>,
     lastTurnFinished: Boolean
 ): Map<String, TurnUsage> = splitTurns(messages, lastTurnFinished).associate { turn ->
-    turn.endMessage.id to TurnUsage(
-        inputTokens = turn.assistantMessages.sumOf { it.inputTokens },
-        outputTokens = turn.assistantMessages.sumOf { it.outputTokens },
-        cachedInputTokens = turn.assistantMessages.sumOf { it.cachedInputTokens }
-    )
+    turn.endMessage.id to turn.assistantMessages.let { calls ->
+        val outputCalls = calls.filter { it.outputTokens > 0 }
+        val hasCompleteTiming = outputCalls.isNotEmpty() && outputCalls.all {
+            (it.generationWindowMillis ?: 0) > 0
+        }
+        val generationWindowMillis = outputCalls.sumOf { it.generationWindowMillis?.toLong() ?: 0L }
+        val totalOutputTokens = calls.sumOf { it.outputTokens }
+        TurnUsage(
+            inputTokens = calls.sumOf { it.inputTokens },
+            outputTokens = totalOutputTokens,
+            cachedInputTokens = calls.sumOf { it.cachedInputTokens },
+            outputTokensPerSecond = if (hasCompleteTiming && generationWindowMillis > 0) {
+                (totalOutputTokens.toDouble() * 1000 / generationWindowMillis)
+                    .roundToInt()
+                    .coerceAtLeast(1)
+            } else null
+        )
+    }
 }
 
 /** 任务耗时格式化：不足 1 分钟显示 `12s`，不足 1 小时显示 `2:05`，更长显示 `1:02:05`。 */
@@ -212,6 +226,8 @@ internal fun AgentMessageItem(
     /** 工具行手动展开/收起时回传新状态，由上层持久化。 */
     onToolExpandedChange: ((Boolean) -> Unit)? = null,
     reasoningExpandedOverride: Boolean? = null,
+    /** 思考卡片没有手动展开/收起记录的初始展开态，取自「思考自动展开」偏好。 */
+    reasoningDefaultExpanded: Boolean = false,
     onReasoningExpandedChange: ((Boolean) -> Unit)? = null,
     /** 本 item 内容的外层内边距：工具调用分组展开时由 [AIChatPanel] 传入缩进，用于区分层级。 */
     contentPadding: PaddingValues = PaddingValues(0.dp),
@@ -224,6 +240,11 @@ internal fun AgentMessageItem(
     /** 长消息分块渲染：非 null 时正文 MarkdownContent 只渲染该片段。
      *  分块之间气泡无缝衔接（首块带思考、末块带操作行与底部圆角），复制按钮仍复制整条 message.content。 */
     contentSlice: String? = null,
+    /**
+     * 插件聊天显示转化后的纯文本投影。仅助手正文、非分块消息使用；不写入 message.content、
+     * Markdown 解析缓存或复制/更多等操作入口，原文仍按 Markdown 渲染。
+     */
+    displayText: String? = null,
     /** 是否为分块的首块（渲染思考块、顶部圆角）；非分块消息恒为 true。 */
     isChunkHeader: Boolean = true,
     /** 是否渲染本条消息自带的思考块。默认 true；整轮折叠把思考抽出为独立过程项时传 false，避免重复。 */
@@ -312,6 +333,7 @@ internal fun AgentMessageItem(
                 cache = markdownCache,
                 durationMs = reasoningDurationMs,
                 expandedOverride = reasoningExpandedOverride,
+                defaultExpanded = reasoningDefaultExpanded,
                 onExpandedChange = onReasoningExpandedChange
             )
         }
@@ -369,19 +391,30 @@ internal fun AgentMessageItem(
                         } else {
                             // 助手正文：不套容器，直接铺在页面底色上（文档流）。分块之间只留一个段落间距，
                             // 整条消息看起来仍是连续的一段正文。
-                            SelectionContainer {
-                                CompositionLocalProvider(
-                                    LocalTextSelectionColors provides TextSelectionColors(
-                                        handleColor = MaterialTheme.colorScheme.primary,
-                                        backgroundColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.32f),
-                                    )
-                                ) {
-                                    MarkdownContent(
-                                        text = contentSlice ?: message.content,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        modifier = Modifier.fillMaxWidth(),
-                                        cache = markdownCache,
-                                    )
+                            val transformed = displayText?.takeIf { contentSlice == null }
+                            if (transformed != null) {
+                                // 插件还原的可能含敏感明文：不复用可长按选区的 Markdown 容器，
+                                // 避免用户经系统选区复制绕过原有“复制原文”动作。
+                                ChatDisplayPlainText(
+                                    text = transformed,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            } else {
+                                SelectionContainer {
+                                    CompositionLocalProvider(
+                                        LocalTextSelectionColors provides TextSelectionColors(
+                                            handleColor = MaterialTheme.colorScheme.primary,
+                                            backgroundColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.32f),
+                                        )
+                                    ) {
+                                        MarkdownContent(
+                                            text = contentSlice ?: message.content,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.fillMaxWidth(),
+                                            cache = markdownCache,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -406,8 +439,10 @@ internal fun AgentMessageItem(
                 val cacheHitRate = turnUsage?.let {
                     formatCacheHitRate(it.inputTokens, it.cachedInputTokens)
                 }
+                val outputRate = turnUsage?.outputTokensPerSecond
                 val durationText = taskDurationMs?.let { formatTaskDuration(it) }
-                val hasMeta = isUser || tokenStats != null || cacheHitRate != null || durationText != null
+                val hasMeta = isUser || tokenStats != null || cacheHitRate != null ||
+                    outputRate != null || durationText != null
                 val actionsVisible = isUser || showActions
                 if ((hasContent || hasAttachments) && message.role != MessageRole.TOOL && isChunkFooter &&
                     (actionsVisible || hasMeta)
@@ -465,6 +500,11 @@ internal fun AgentMessageItem(
                             )
                             Spacer(Modifier.width(2.dp))
                             ChatMetaText(text = cacheHitRate)
+                            emitted = true
+                        }
+                        if (outputRate != null) {
+                            if (emitted) Spacer(Modifier.width(Spacing.sm))
+                            ChatMetaText(text = stringResource(R.string.chat_output_rate, outputRate))
                             emitted = true
                         }
                         if (durationText != null) {

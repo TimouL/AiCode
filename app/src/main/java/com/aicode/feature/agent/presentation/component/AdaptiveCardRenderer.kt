@@ -38,6 +38,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -69,6 +70,7 @@ import com.aicode.feature.settings.domain.model.ContainerStyle
 import com.aicode.feature.settings.domain.model.DividerElement
 import com.aicode.feature.settings.domain.model.FactSetElement
 import com.aicode.feature.settings.domain.model.FlowRowElement
+import com.aicode.feature.settings.domain.model.GridElement
 import com.aicode.feature.settings.domain.model.ImageElement
 import com.aicode.feature.settings.domain.model.MetricElement
 import com.aicode.feature.settings.domain.model.ProgressBarElement
@@ -82,6 +84,21 @@ import com.aicode.feature.settings.domain.model.TabSetElement
 import com.aicode.feature.settings.domain.model.TextBlockElement
 import com.aicode.feature.settings.domain.model.TextSize
 import com.aicode.feature.settings.domain.model.TextWeight
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.text.font.FontFamily
+import com.aicode.feature.agent.presentation.component.MarkdownContent
+import com.aicode.feature.settings.domain.model.ActionSubmitElement
+import com.aicode.feature.settings.domain.model.CardElement
+import com.aicode.feature.settings.domain.model.CodeBlockElement
+import com.aicode.feature.settings.domain.model.InputListElement
+import com.aicode.feature.settings.domain.model.InputSelectElement
+import com.aicode.feature.settings.domain.model.InputTextElement
+import com.aicode.feature.settings.domain.model.InputToggleElement
+import com.aicode.feature.settings.domain.model.MarkdownBlockElement
+import com.aicode.feature.settings.domain.parser.AdaptiveCardParser
+import compose.icons.feathericons.ChevronDown
+import compose.icons.feathericons.ChevronUp
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.Copy
 import compose.icons.feathericons.ExternalLink
@@ -89,6 +106,7 @@ import compose.icons.feathericons.HelpCircle
 
 /**
  * Adaptive Card 原生 Compose 渲染主入口。
+ * 统一支持供应商面板（DIY）与插件结构化页面的渲染。
  */
 @Composable
 fun AdaptiveCardView(
@@ -96,34 +114,41 @@ fun AdaptiveCardView(
     isExpanded: Boolean,
     onAction: (AdaptiveCardAction) -> Unit = {},
     onRefresh: () -> Unit = {},
+    formState: MutableMap<String, Any>? = null,
+    onSubmit: ((actionId: String, commandTemplate: String?, formValues: Map<String, Any>) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
-    if (!isExpanded) {
-        // ── 收起态视图 ──
-        if (card.compact != null) {
-            RenderElement(card.compact, isCompact = true, onAction = onAction, onRefresh = onRefresh, modifier = modifier)
-        } else {
-            // 自动从 body 提取前 2~3 个主要组件紧凑展示
-            Row(
-                modifier = modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(Spacing.md)
-            ) {
-                card.body.take(3).forEach { element ->
-                    Box(modifier = Modifier.weight(1f)) {
-                        RenderElement(element, isCompact = true, onAction = onAction, onRefresh = onRefresh)
+    CompositionLocalProvider(
+        LocalCardFormState provides formState,
+        LocalCardOnSubmit provides onSubmit
+    ) {
+        if (!isExpanded) {
+            // ── 收起态视图 ──
+            if (card.compact != null) {
+                RenderElement(card.compact, isCompact = true, onAction = onAction, onRefresh = onRefresh, modifier = modifier)
+            } else {
+                // 自动从 body 提取前 2~3 个主要组件紧凑展示
+                Row(
+                    modifier = modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.md)
+                ) {
+                    card.body.take(3).forEach { element ->
+                        Box(modifier = Modifier.weight(1f)) {
+                            RenderElement(element, isCompact = true, onAction = onAction, onRefresh = onRefresh)
+                        }
                     }
                 }
             }
-        }
-    } else {
-        // ── 展开态视图 ──
-        Column(
-            modifier = modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(Spacing.sm)
-        ) {
-            card.body.forEach { element ->
-                RenderElement(element, isCompact = false, onAction = onAction, onRefresh = onRefresh)
+        } else {
+            // ── 展开态视图 ──
+            Column(
+                modifier = modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(Spacing.sm)
+            ) {
+                card.body.forEach { element ->
+                    RenderElement(element, isCompact = false, onAction = onAction, onRefresh = onRefresh)
+                }
             }
         }
     }
@@ -142,6 +167,7 @@ private fun RenderElement(
         is ColumnElement -> RenderColumn(element, isCompact, onAction, onRefresh, modifier)
         is ContainerElement -> RenderContainer(element, isCompact, onAction, onRefresh, modifier)
         is RowElement -> RenderRow(element, isCompact, onAction, onRefresh, modifier)
+        is GridElement -> RenderGrid(element, isCompact, onAction, onRefresh, modifier)
         is FlowRowElement -> RenderFlowRow(element, isCompact, onAction, onRefresh, modifier)
         is ScrollRowElement -> RenderScrollRow(element, isCompact, onAction, onRefresh, modifier)
         is SpacerElement -> RenderSpacer(element, modifier)
@@ -160,6 +186,15 @@ private fun RenderElement(
         is StatusDotElement -> RenderStatusDot(element, modifier)
         is FactSetElement -> RenderFactSet(element, modifier)
         is DividerElement -> RenderDivider(element, modifier)
+        // ── 通用表单与富文本扩展 ──
+        is InputTextElement -> RenderInputText(element, modifier)
+        is InputSelectElement -> RenderInputSelect(element, modifier)
+        is InputToggleElement -> RenderInputToggle(element, modifier)
+        is InputListElement -> RenderInputList(element, modifier)
+        is CodeBlockElement -> RenderCodeBlock(element, modifier)
+        is MarkdownBlockElement -> RenderMarkdownBlock(element, modifier)
+        is CardElement -> RenderCard(element, isCompact, onAction, onRefresh, modifier)
+        is ActionSubmitElement -> RenderActionSubmit(element, modifier)
     }
 }
 
@@ -1191,4 +1226,163 @@ private fun parseHexColor(hex: String): Color? {
     return runCatching {
         Color(android.graphics.Color.parseColor(hex))
     }.getOrNull()
+}
+
+
+@Composable
+private fun RenderGrid(
+    element: GridElement,
+    isCompact: Boolean,
+    onAction: (AdaptiveCardAction) -> Unit,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val hGap = (element.gapDp ?: 8).dp
+    val vGap = (element.verticalGapDp ?: 8).dp
+    val columns = maxOf(1, element.columns)
+    val chunked = remember(element.items, columns) {
+        element.items.chunked(columns)
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .applyMargin(element.margin)
+            .applyPadding(element.padding),
+        verticalArrangement = Arrangement.spacedBy(vGap)
+    ) {
+        chunked.forEach { rowItems ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(hGap)
+            ) {
+                rowItems.forEach { item ->
+                    Box(modifier = Modifier.weight(1f)) {
+                        RenderElement(item, isCompact, onAction, onRefresh)
+                    }
+                }
+                if (rowItems.size < columns) {
+                    repeat(columns - rowItems.size) {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ════════════════════════════════════════════════════════════════
+// 通用结构化表单与富组件原生渲染（支持插件与自定义面板）
+// ════════════════════════════════════════════════════════════════
+
+@Composable
+private fun RenderCodeBlock(
+    element: CodeBlockElement,
+    modifier: Modifier = Modifier
+) {
+    val formState = LocalCardFormState.current
+    val codeToShow = if (formState != null && element.code.contains("$")) {
+        AdaptiveCardParser.interpolate(element.code, formState.toMap())
+    } else {
+        element.code
+    }
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color(0xFF1E1E1E))
+            .padding(Spacing.md)
+    ) {
+        Text(
+            text = codeToShow,
+            style = MaterialTheme.typography.bodyMedium.copy(
+                fontFamily = FontFamily.Monospace,
+                fontSize = 13.sp,
+                lineHeight = 19.sp
+            ),
+            color = Color(0xFFD4D4D4)
+        )
+    }
+}
+
+@Composable
+private fun RenderMarkdownBlock(
+    element: MarkdownBlockElement,
+    modifier: Modifier = Modifier
+) {
+    Box(modifier = modifier.fillMaxWidth()) {
+        MarkdownContent(
+            text = element.content,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+    }
+}
+
+@Composable
+private fun RenderCard(
+    element: CardElement,
+    isCompact: Boolean,
+    onAction: (AdaptiveCardAction) -> Unit,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var expanded by remember { mutableStateOf(element.expandedDefault) }
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .applyMargin(element.margin),
+        shape = RoundedCornerShape(Radius.mdLarge),
+        color = MaterialTheme.semanticColors.cardSurface,
+        tonalElevation = 1.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .applyPadding(element.padding ?: CardPadding.all(12))
+        ) {
+            if (!element.title.isNullOrBlank()) {
+                if (element.collapsible) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { expanded = !expanded }
+                            .padding(bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = element.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(
+                            imageVector = if (expanded) FeatherIcons.ChevronUp else FeatherIcons.ChevronDown,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                } else {
+                    Text(
+                        text = element.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    )
+                }
+            }
+            AnimatedVisibility(visible = !element.collapsible || expanded) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.sm)
+                ) {
+                    element.items.forEach { child ->
+                        RenderElement(child, isCompact, onAction, onRefresh)
+                    }
+                }
+            }
+        }
+    }
 }

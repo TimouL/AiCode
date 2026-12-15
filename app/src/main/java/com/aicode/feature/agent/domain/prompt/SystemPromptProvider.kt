@@ -2,7 +2,9 @@ package com.aicode.feature.agent.domain.prompt
 
 import android.content.Context
 import com.aicode.core.util.FileLogger
+import com.aicode.feature.agent.domain.container.BackendExecutionContext
 import com.aicode.feature.agent.domain.container.ContainerInstaller
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
 import com.aicode.feature.agent.domain.memory.MemoryRepository
 import com.aicode.feature.agent.domain.memory.MemoryScope
 import com.aicode.feature.agent.domain.model.AgentContext
@@ -12,10 +14,10 @@ import com.aicode.feature.agent.domain.skill.SkillRepository
 import com.aicode.feature.agent.domain.subagent.AgentDefinition
 import com.aicode.feature.agent.domain.subagent.AgentDefinitionRepository
 import com.aicode.feature.agent.domain.subagent.InjectPart
-import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -58,10 +60,13 @@ class SystemPromptProvider @Inject constructor(
         private val cachedByKey = ConcurrentHashMap<SourceCacheKey, String>()
 
         override fun build(ctx: AgentContext): String? {
-            val key = SourceCacheKey(ctx.sessionId, ctx.projectRoot)
+            val key = SourceCacheKey(ctx.sessionId, ctx.projectRoot, environment = cacheEnvironment())
             val cached = cachedByKey[key]
             if (cached != null) return cached.ifEmpty { null }
-            val skills = try { skillRepository.listSkills() } catch (e: Exception) { return null }
+            val skills = try { skillRepository.listSkills() } catch (e: Exception) {
+                if (e is IOException) throw e
+                return null
+            }
             if (skills.isEmpty()) {
                 cachedByKey[key] = ""
                 return null
@@ -102,14 +107,19 @@ class SystemPromptProvider @Inject constructor(
                 ctx.sessionId,
                 ctx.projectRoot,
                 ctx.mode,
-                agentDefinitionRepository.definitionsVersion
+                agentDefinitionRepository.definitionsVersion,
+                cacheEnvironment()
             )
             val cached = cachedByKey[key]
             if (cached != null) return cached.ifEmpty { null }
             val entries = try {
                 agentDefinitionRepository.listEnabled()
             } catch (e: Exception) {
-                FileLogger.w(TAG, "扫描子代理定义失败: ${e.message}", e)
+                // 连接身份变化（刚好连上/重连）是瞬态竞态，缓存层已重试过，这里不再当故障上报。
+                if (e !is com.aicode.feature.workspace.domain.RemoteAgentConfigIdentityChangedException) {
+                    FileLogger.w(TAG, "扫描子代理定义失败: ${e.message}", e)
+                }
+                if (e is IOException) throw e
                 return null
             }
             if (entries.isEmpty()) {
@@ -184,16 +194,22 @@ class SystemPromptProvider @Inject constructor(
     }
 
     private inner class WorkspaceSource : PromptSource {
-        override fun build(ctx: AgentContext): String =
-            if (ctx.projectRoot.isNotBlank()) "~/workspace" else "（未选择工作区）"
+        override fun build(ctx: AgentContext): String {
+            if (ctx.projectRoot.isBlank()) return "（未选择工作区）"
+            val backend = BackendExecutionContext.binding()?.backend ?: executionModeHolder.currentBackend()
+            return when {
+                backend.id == ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID -> ctx.projectRoot
+                backend.capabilities.isRemoteEnvironment ->
+                    backend.workspaceRootDisplay(ctx.projectRoot).ifBlank { ctx.projectRoot }
+                else -> "~/workspace"
+            }
+        }
     }
 
     private inner class EnvironmentSource : PromptSource {
         override fun build(ctx: AgentContext): String =
-            when (executionModeHolder.currentMode()) {
-                ExecutionMode.LOCAL_PROOT -> "本地容器（PRoot）"
-                ExecutionMode.REMOTE_SSH -> "远程 SSH 服务器"
-            }
+            (BackendExecutionContext.binding()?.backend ?: executionModeHolder.currentBackend())
+                .environmentDescription()
     }
 
     /** 记忆清单拆分为全局/项目两组纯列表，供 `{{AICODE_MEMORY_GLOBAL}}` / `{{AICODE_MEMORY_PROJECT}}` 变量使用。 */
@@ -208,7 +224,7 @@ class SystemPromptProvider @Inject constructor(
         private val cachedByKey = ConcurrentHashMap<SourceCacheKey, MemoryLists>()
 
         fun build(ctx: AgentContext): MemoryLists {
-            val key = SourceCacheKey(ctx.sessionId, ctx.projectRoot)
+            val key = SourceCacheKey(ctx.sessionId, ctx.projectRoot, environment = cacheEnvironment())
             cachedByKey[key]?.let { return it }
             val memories = try { memoryRepository.listMemories(ctx.projectRoot) } catch (e: Exception) {
                 return MemoryLists(null, null)
@@ -240,8 +256,13 @@ class SystemPromptProvider @Inject constructor(
         val sessionId: String?,
         val projectRoot: String,
         val mode: AgentMode? = null,
-        val definitionVersion: Long = 0
+        val definitionVersion: Long = 0,
+        val environment: String
     )
+
+    private fun cacheEnvironment(): String =
+        BackendExecutionContext.binding()?.environmentCacheKey
+            ?: executionModeHolder.currentBackend().environmentCacheKey()
 
     private val staticRuleSource = StaticRuleSource()
     private val subAgentBaseSource = SubAgentBaseSource()

@@ -5,6 +5,7 @@ import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.flow.emptyFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
@@ -18,7 +19,7 @@ import java.nio.file.Files
 /**
  * WorkspacePathMapper：容器路径 ↔ 宿主真实路径互转。
  * 固定环境：宿主工作区=/data/ws、AI 配置目录=/data/aicode、rootfs=/data/rootfs、容器 home=/root。
- * activeProfileIdFlow 用 emptyFlow()，让 init 协程的 collect 永不触发，避免真实 DataStore 调用
+ * activeProfileFlow 用 emptyFlow()，让 init 协程的 collect 永不触发，避免真实 DataStore 调用
  * 与异步 profile 切换（extraBindings 挂载分支依赖该异步更新，纯 JVM 下竞态不稳定，不在本类覆盖）。
  */
 class WorkspacePathMapperTest {
@@ -48,7 +49,7 @@ class WorkspacePathMapperTest {
         every { workspaceRepository.currentPath() } returns wsRoot
         every { containerInstaller.aicodeDir } returns File(aicodeDir)
         every { containerInstaller.rootfsDirFor(any()) } returns File(rootfsDir)
-        every { containerSettingsRepository.activeProfileIdFlow } returns emptyFlow()
+        every { containerSettingsRepository.activeProfileFlow } returns emptyFlow()
         every { pathHomeResolver.home() } returns home
         // expandHome 保持真实展开语义，让 toHostFile 里的 ~ 前缀与生产行为一致
         every { pathHomeResolver.expandHome(any()) } answers {
@@ -107,6 +108,17 @@ class WorkspacePathMapperTest {
     @Test
     fun toHostFile_inputIsTrimmed() {
         assertEquals(File(wsRoot), newMapper().toHostFile("  ~/workspace  "))
+    }
+
+    @Test
+    fun toHostFile_explicitWorkspacePath_doesNotReadCurrentWorkspace() {
+        val mapper = newMapper()
+        every { workspaceRepository.currentPath() } throws
+            IllegalStateException("explicit workspace path must not read current workspace")
+
+        assertEquals(File("/other/ws/src/Main.kt"), mapper.toHostFile("~/workspace/src/Main.kt", "/other/ws"))
+        assertEquals(File("/other/ws/src/Main.kt"), mapper.toHostFile("src/Main.kt", "/other/ws"))
+        verify(exactly = 0) { workspaceRepository.currentPath() }
     }
 
     // ---------- toContainerPath：宿主路径 → 容器路径 ----------

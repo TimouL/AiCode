@@ -3,6 +3,8 @@ package com.aicode.feature.agent.domain.model
 import kotlinx.serialization.Serializable
 import com.aicode.feature.agent.domain.subagent.AgentDefinition
 import com.aicode.feature.agent.domain.tool.ToolCall
+import com.aicode.feature.agent.domain.tool.browser.BrowserWorkspaceToken
+import com.aicode.feature.agent.domain.workflow.WorkflowTurnContext
 
 @Serializable
 sealed class AgentMessage {
@@ -81,16 +83,29 @@ data class AgentContext(
     val goalStatus: GoalStatus? = null,
     /** 思考强度（"low"/"medium"/"high"），随每次 LLM 请求传给支持的 provider。 */
     val reasoningEffort: String? = null,
+    /** 当前会话是否为 OpenAI 请求启用 Fast 服务档位。 */
+    val fastMode: Boolean = false,
     /**
      * 本会话绑定的自定义子代理定义；非空表示这是一个按定义运行的子代理会话，
      * 系统提示词与工具集都按其配置组装（见 [com.aicode.feature.agent.domain.prompt.SystemPromptProvider]）。
      */
-    val agentDefinition: AgentDefinition? = null
+    val agentDefinition: AgentDefinition? = null,
+    val turn: WorkflowTurnContext? = null,
+    val browserWorkspaceToken: BrowserWorkspaceToken? = null
 ) {
     /**
      * 工具授权判定用的有效模式：goal 自主循环激活期间按 AUTO 放行（保留灾难性安全防护），
      * 与用户可见的 [mode] 解耦——goal 不改变会话显示的模式，只改变授权强度。
      */
     val permissionMode: AgentMode
-        get() = if (goalStatus == GoalStatus.ACTIVE) AgentMode.AUTO else mode
+        get() = turn?.permissionMode ?: if (goalStatus == GoalStatus.ACTIVE) AgentMode.AUTO else mode
+
+    fun withMode(mode: AgentMode, modeBeforePlan: AgentMode? = this.modeBeforePlan): AgentContext {
+        val nextPermissionMode = if (goalStatus == GoalStatus.ACTIVE) AgentMode.AUTO else mode
+        return copy(
+            mode = mode,
+            modeBeforePlan = modeBeforePlan,
+            turn = turn?.copy(permissionMode = nextPermissionMode)
+        )
+    }
 }

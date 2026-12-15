@@ -2,10 +2,9 @@ package com.aicode.feature.settings.presentation.component
 
 import android.content.ClipData
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,27 +16,25 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import com.aicode.core.ui.AdaptiveModalBottomSheet
 import androidx.compose.material3.Surface
-import com.aicode.core.ui.AppSwitch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,183 +42,301 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aicode.R
+import com.aicode.core.theme.LogLevelColors
 import com.aicode.core.theme.Radius
 import com.aicode.core.theme.Spacing
-import com.aicode.core.theme.LogLevelColors
 import com.aicode.core.theme.semanticColors
+import com.aicode.core.ui.AdaptiveModalBottomSheet
+import com.aicode.core.ui.FloatingTabBar
+import com.aicode.core.ui.FloatingTabItem
 import com.aicode.core.util.LogLevel
+import com.aicode.feature.settings.presentation.LogFileItem
+import com.aicode.feature.settings.presentation.LogLevelFilter
+import com.aicode.feature.settings.presentation.LogSearchMode
+import com.aicode.feature.settings.presentation.LogSourceTab
 import com.aicode.feature.settings.presentation.LogViewerUiState
 import compose.icons.FeatherIcons
+import compose.icons.feathericons.AlertCircle
 import compose.icons.feathericons.Check
+import compose.icons.feathericons.ChevronDown
 import compose.icons.feathericons.Copy
+import compose.icons.feathericons.Cpu
 import compose.icons.feathericons.FileText
-import compose.icons.feathericons.MessageSquare
+import compose.icons.feathericons.Search
+import compose.icons.feathericons.Sliders
+import compose.icons.feathericons.Trash2
 import compose.icons.feathericons.X
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * 日志合并页：日志等级（点击弹底部面板）+ 日志文件切换 + 搜索/复制 + 结构化彩色日志列表。
- * 页面布局对齐设置页分组风格；日志行按 logcat 风格渲染（等级徽章 + 时间 + tag + 消息）。
+ * 诊断工作台式日志页：
+ * - 顶部紧凑工具栏：文件选择 + 记录等级药丸、搜索栏（过滤/定位切换）、筛选胶囊行 + 右侧固定复制按钮；
+ * - 中部圆角卡片视口：主日志与堆栈归并为同一条目共用底色、堆栈默认可折叠隐藏、分段加载更早、折行/横滑切换；
+ * - 底部复用 Git 同款 [FloatingTabBar] 悬浮切换三类日志源（应用日志 / AI 请求 / 崩溃追踪）。
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun LogSection(
     current: LogLevel,
-    onSelect: (LogLevel) -> Unit,
+    onOpenLevelSheet: () -> Unit,
     state: LogViewerUiState,
+    onSelectSource: (LogSourceTab) -> Unit,
     onSelectFile: (String) -> Unit,
-    onClearFilter: () -> Unit,
+    onDeleteFile: (String) -> Unit,
+    onSelectLevelFilter: (LogLevelFilter) -> Unit,
+    onSelectTagFilter: (String?) -> Unit,
+    onClearMcpFilter: () -> Unit,
+    onLoadEarlier: () -> Unit,
+    onLoadAiDetail: (Int) -> Unit,
     onRefresh: () -> Unit
 ) {
-    var showLevelSheet by remember { mutableStateOf(false) }
     var showFileSheet by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
+    var searchMode by remember { mutableStateOf(LogSearchMode.FILTER) }
+    var aiErrorsOnly by remember { mutableStateOf(false) }
+    var wrapLines by remember { mutableStateOf(true) }
 
-    val entries = remember(state.content) { parseLogLines(state.content) }
-    val filtered = remember(entries, query) {
-        if (query.isBlank()) entries
-        else entries.filter { it.raw.contains(query, ignoreCase = true) }
+    val textListState = rememberLazyListState()
+    val aiListState = rememberLazyListState()
+    val tabsScrolling by remember {
+        derivedStateOf {
+            when (state.source) {
+                LogSourceTab.AI -> aiListState.isScrollInProgress
+                LogSourceTab.APP, LogSourceTab.CRASH -> textListState.isScrollInProgress
+            }
+        }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(Spacing.lg),
-        verticalArrangement = Arrangement.spacedBy(Spacing.md)
-    ) {
-        // ── 日志等级 + 日志文件：同一卡片两行 ──
-        SettingsGroup {
-            SettingsRow(
-                icon = FeatherIcons.FileText,
-                title = stringResource(R.string.log_level),
-                onClick = { showLevelSheet = true },
-                trailing = {
-                    Surface(
-                        shape = RoundedCornerShape(Radius.pill),
-                        color = logLevelColor(current).copy(alpha = 0.15f)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .background(logLevelColor(current), RoundedCornerShape(Radius.pill))
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = current.name,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Medium,
-                                color = logLevelColor(current)
-                            )
-                        }
-                    }
+    val groupedEntries = remember(state.content, state.source) {
+        if (state.source == LogSourceTab.AI) emptyList()
+        else parseGroupedLogEntries(state.content)
+    }
+
+    val filteredEntries = remember(groupedEntries, query, searchMode, state.source) {
+        if (state.source == LogSourceTab.AI) emptyList()
+        else if (query.isBlank() || searchMode == LogSearchMode.FIND) groupedEntries
+        else groupedEntries.filter { it.raw.contains(query, ignoreCase = true) }
+    }
+
+    val filteredAiBlocks = remember(state.aiBlocks, query, aiErrorsOnly, state.source) {
+        if (state.source != LogSourceTab.AI) emptyList()
+        else state.aiBlocks.filter { block ->
+            val passErr = !aiErrorsOnly || block.isError
+            val passQuery = query.isBlank() ||
+                block.providerModel.contains(query, ignoreCase = true) ||
+                block.methodUrl.contains(query, ignoreCase = true) ||
+                "#${block.seq}".contains(query, ignoreCase = true)
+            passErr && passQuery
+        }
+    }
+
+    val copyPayload = remember(state.source, filteredEntries, filteredAiBlocks, state.aiBlockDetails, query) {
+        when (state.source) {
+            LogSourceTab.AI -> filteredAiBlocks.joinToString("\n\n") { block ->
+                state.aiBlockDetails[block.seq]?.rawText
+                    ?: "#${block.seq} [${block.providerModel}] ${block.requestTime} ${block.methodUrl}"
+            }
+            LogSourceTab.APP, LogSourceTab.CRASH -> {
+                val linesToCopy = if (query.isNotBlank() && searchMode == LogSearchMode.FIND) {
+                    filteredEntries.filter { it.raw.contains(query, ignoreCase = true) }
+                } else {
+                    filteredEntries
                 }
-            )
-            SettingsDivider()
-            SettingsRow(
-                title = stringResource(R.string.log_files),
-                subtitle = state.selectedFileName
-                    ?.removePrefix("log-")
-                    ?.removeSuffix(".txt")
-                    ?: stringResource(R.string.settings_log_no_files),
-                onClick = { showFileSheet = true },
-                enabled = state.files.isNotEmpty()
-            )
+                linesToCopy.joinToString("\n") { it.raw }
+            }
         }
+    }
 
-        // ── 搜索 + 复制 ──
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
+    val selectedFileItem = remember(state.files, state.selectedFileName) {
+        state.files.firstOrNull { it.fileName == state.selectedFileName }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = Spacing.lg, vertical = Spacing.xs),
+            verticalArrangement = Arrangement.spacedBy(Spacing.xs)
         ) {
-            ModelSearchField(
-                query = query,
-                onQueryChange = { query = it },
-                placeholder = stringResource(R.string.log_search_hint),
-                modifier = Modifier.weight(1f)
-            )
-            Spacer(Modifier.width(Spacing.sm))
-            CopyLogButton(
-                text = filtered.joinToString("\n") { it.raw },
-                enabled = filtered.isNotEmpty()
-            )
-        }
-
-        // ── MCP 过滤徽章（从 MCP 弹窗进入时显示，可清除）──
-        state.filterServerName?.let { server ->
-            Surface(
-                shape = RoundedCornerShape(Radius.pill),
-                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+            // ── 1. 文件选择 + 记录等级药丸 ──
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = stringResource(R.string.log_mcp_prefix, server),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary
+                LogFilePickerPill(
+                    selected = selectedFileItem,
+                    hasFiles = state.files.isNotEmpty(),
+                    onClick = { showFileSheet = true },
+                    modifier = Modifier.weight(1f)
+                )
+                LogLevelPill(
+                    level = current,
+                    onClick = onOpenLevelSheet
+                )
+            }
+
+            // ── 2. 搜索框 + 过滤/定位切换胶囊 ──
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Spacing.xs)
+            ) {
+                ModelSearchField(
+                    query = query,
+                    onQueryChange = { query = it },
+                    placeholder = stringResource(R.string.log_search_hint),
+                    modifier = Modifier.weight(1f),
+                    trailing = if (query.isNotEmpty()) {
+                        {
+                            IconButton(
+                                onClick = { query = "" },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    FeatherIcons.X,
+                                    contentDescription = stringResource(R.string.common_clear),
+                                    tint = MaterialTheme.semanticColors.subtleText,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
+                        }
+                    } else null
+                )
+                if (state.source != LogSourceTab.AI) {
+                    SearchModeTogglePill(
+                        mode = searchMode,
+                        onToggle = {
+                            searchMode = if (searchMode == LogSearchMode.FILTER) {
+                                LogSearchMode.FIND
+                            } else {
+                                LogSearchMode.FILTER
+                            }
+                        }
                     )
-                    IconButton(
-                        onClick = onClearFilter,
-                        modifier = Modifier.size(24.dp)
-                    ) {
-                        Icon(
-                            FeatherIcons.X,
-                            contentDescription = stringResource(R.string.log_clear_filter),
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(14.dp)
+                }
+            }
+
+            // ── 3. 筛选胶囊条 + 同行右侧固定复制按钮 ──
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
+            ) {
+                when (state.source) {
+                    LogSourceTab.APP -> AppFilterChipsRow(
+                        levelFilter = state.levelFilter,
+                        onSelectLevelFilter = onSelectLevelFilter,
+                        mcpServerName = state.filterServerName,
+                        onClearMcpFilter = onClearMcpFilter,
+                        tagFilter = state.filterTag,
+                        onClearTagFilter = { onSelectTagFilter(null) },
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    LogSourceTab.AI -> {
+                        val errCount = remember(state.aiBlocks) { state.aiBlocks.count { it.isError } }
+                        AiFilterChipsRow(
+                            errorsOnly = aiErrorsOnly,
+                            errorCount = errCount,
+                            onSelectErrorsOnly = { aiErrorsOnly = it },
+                            modifier = Modifier.weight(1f)
                         )
                     }
+
+                    LogSourceTab.CRASH -> Spacer(Modifier.weight(1f))
+                }
+
+                CompactCopyButton(
+                    text = copyPayload,
+                    enabled = copyPayload.isNotEmpty()
+                )
+            }
+
+            // ── 4. 圆角卡片日志视口 ──
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.semanticColors.cardSurface,
+                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+            ) {
+                when {
+                    state.loading -> Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.dp)
+                    }
+
+                    state.error != null -> Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(Spacing.lg),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = state.error,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+
+                    state.source == LogSourceTab.AI -> AiLogsViewport(
+                        currentLevel = current,
+                        onOpenLevelSheet = onOpenLevelSheet,
+                        state = state,
+                        blocks = filteredAiBlocks,
+                        listState = aiListState,
+                        query = query,
+                        filterActive = query.isNotBlank() || aiErrorsOnly,
+                        onLoadEarlier = onLoadEarlier,
+                        onLoadDetail = onLoadAiDetail
+                    )
+
+                    else -> TextLogsViewport(
+                        state = state,
+                        entries = filteredEntries,
+                        listState = textListState,
+                        query = query,
+                        searchMode = searchMode,
+                        wrapLines = wrapLines,
+                        onToggleWrap = { wrapLines = !wrapLines },
+                        onTagClick = onSelectTagFilter,
+                        onLoadEarlier = onLoadEarlier,
+                        onRefresh = onRefresh
+                    )
                 }
             }
         }
 
-        // ── 日志内容 ──
-        Card(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f),
-            shape = RoundedCornerShape(Radius.md),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-        ) {
-            LogContent(
-                state = state,
-                entries = filtered,
-                searchActive = query.isNotBlank(),
-                onRefresh = onRefresh
-            )
-        }
-    }
-
-    if (showLevelSheet) {
-        LogLevelSheet(
-            current = current,
-            onSelect = {
-                onSelect(it)
-                showLevelSheet = false
-            },
-            onDismiss = { showLevelSheet = false }
+        // ── 5. 底部悬浮液态玻璃 Tab 栏（对齐 GitScreen） ──
+        FloatingTabBar(
+            selected = state.source.ordinal,
+            onSelect = { index -> onSelectSource(LogSourceTab.entries[index]) },
+            items = listOf(
+                FloatingTabItem(FeatherIcons.FileText, stringResource(R.string.log_source_app)),
+                FloatingTabItem(FeatherIcons.Cpu, stringResource(R.string.log_source_ai)),
+                FloatingTabItem(FeatherIcons.AlertCircle, stringResource(R.string.log_source_crash))
+            ),
+            maskColor = settingsPageBackground(),
+            isScrolling = tabsScrolling,
+            modifier = Modifier.align(Alignment.BottomCenter)
         )
     }
 
@@ -233,248 +348,296 @@ internal fun LogSection(
                 onSelectFile(it)
                 showFileSheet = false
             },
+            onDelete = onDeleteFile,
             onDismiss = { showFileSheet = false }
         )
     }
 }
 
-/** 日志内容卡片：loading / 错误 / 空态 / 统计行 + 结构化彩色列表；实时滚动开启时每 3 秒静默刷新并跟随最新日志。 */
+/** 当前文件下拉胶囊：展示文件名与体积。 */
 @Composable
-private fun LogContent(
-    state: LogViewerUiState,
-    entries: List<LogEntry>,
-    searchActive: Boolean,
-    onRefresh: () -> Unit
+private fun LogFilePickerPill(
+    selected: LogFileItem?,
+    hasFiles: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    when {
-        state.loading -> Box(
-            modifier = Modifier.fillMaxSize(),
-            contentAlignment = Alignment.Center
-        ) {
-            CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.dp)
-        }
-
-        state.error != null -> Box(
+    Surface(
+        onClick = onClick,
+        enabled = hasFiles,
+        modifier = modifier,
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.semanticColors.cardSurface
+    ) {
+        Row(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(Spacing.lg),
-            contentAlignment = Alignment.Center
+                .fillMaxWidth()
+                .padding(horizontal = Spacing.md, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
+            Icon(
+                FeatherIcons.FileText,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(15.dp)
+            )
+            Spacer(Modifier.width(8.dp))
             Text(
-                text = state.error,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.error
+                text = selected?.displayName ?: stringResource(R.string.settings_log_no_files),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (selected != null) {
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = formatLogSize(selected.sizeBytes),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(Modifier.width(4.dp))
+            Icon(
+                FeatherIcons.ChevronDown,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(15.dp)
             )
         }
+    }
+}
 
-        entries.isEmpty() -> Box(
-            modifier = Modifier.fillMaxSize(),
-            contentAlignment = Alignment.Center
+/** 右侧紧凑的「记录等级」药丸（全页唯一等级入口）。 */
+@Composable
+private fun LogLevelPill(
+    level: LogLevel,
+    onClick: () -> Unit
+) {
+    val color = logLevelColor(level)
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.semanticColors.cardSurface,
+        border = BorderStroke(0.5.dp, color.copy(alpha = 0.35f))
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .background(color, CircleShape)
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = level.name,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = color,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+/** 搜索模式切换胶囊（带图标，语义更直观）：过滤（只看匹配）vs 定位（保留上下文跳转）。 */
+@Composable
+private fun SearchModeTogglePill(
+    mode: LogSearchMode,
+    onToggle: () -> Unit
+) {
+    val isFind = mode == LogSearchMode.FIND
+    val accent = if (isFind) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+    Surface(
+        onClick = onToggle,
+        shape = RoundedCornerShape(50),
+        color = if (isFind) {
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+        } else {
+            MaterialTheme.semanticColors.capsuleSurface
+        },
+        border = BorderStroke(
+            0.5.dp,
+            if (isFind) MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+        )
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(
+                imageVector = if (isFind) FeatherIcons.Search else FeatherIcons.Sliders,
+                contentDescription = null,
+                tint = accent,
+                modifier = Modifier.size(13.dp)
+            )
             Text(
                 text = stringResource(
-                    if (searchActive || state.filterServerName != null) {
-                        R.string.log_no_match
-                    } else {
-                        R.string.settings_log_no_files
-                    }
+                    if (isFind) R.string.log_search_mode_find else R.string.log_search_mode_filter
                 ),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Medium,
+                color = accent,
+                maxLines = 1
             )
-        }
-
-        else -> {
-            val listState = rememberLazyListState()
-            val clipboard = LocalClipboard.current
-            val scope = rememberCoroutineScope()
-            var copiedIndex by remember { mutableStateOf<Int?>(null) }
-            var menuIndex by remember { mutableStateOf<Int?>(null) }
-            var followLatest by remember { mutableStateOf(true) }
-
-            // 实时滚动：开启时每 3 秒静默刷新，跟随最新日志
-            LaunchedEffect(followLatest, state.selectedFileName, state.filterServerName) {
-                if (followLatest) {
-                    while (true) {
-                        delay(3000)
-                        onRefresh()
-                    }
-                }
-            }
-
-            LaunchedEffect(entries.size, state.selectedFileName, state.filterServerName, followLatest) {
-                if (followLatest && entries.isNotEmpty()) listState.scrollToItem(entries.lastIndex)
-            }
-            LaunchedEffect(copiedIndex) {
-                if (copiedIndex != null) {
-                    delay(1500)
-                    copiedIndex = null
-                }
-            }
-
-            fun copyLog(text: String) {
-                scope.launch {
-                    clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("log", text)))
-                }
-            }
-
-            Column(modifier = Modifier.fillMaxSize()) {
-                val context = LocalContext.current
-                val summary = if (searchActive) {
-                    context.getString(R.string.log_search_results, entries.size)
-                } else if (state.totalLines > state.shownLines) {
-                    context.getString(R.string.log_show_last_lines, entries.size, state.totalLines)
-                } else {
-                    context.getString(R.string.log_show_lines, entries.size)
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = Spacing.md, vertical = Spacing.sm),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = summary,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Text(
-                        text = stringResource(R.string.log_follow_latest),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(Modifier.width(Spacing.xs))
-                    AppSwitch(
-                        checked = followLatest,
-                        onCheckedChange = { followLatest = it }
-                    )
-                }
-                HorizontalDivider(
-                    thickness = 0.5.dp,
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-                )
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    itemsIndexed(entries) { index, entry ->
-                        LogLine(
-                            entry = entry,
-                            copied = copiedIndex == index,
-                            onClick = {
-                                copyLog(entry.raw)
-                                copiedIndex = index
-                            },
-                            onLongClick = { menuIndex = index }
-                        )
-                    }
-                }
-            }
-
-            // 长按自定义复制：本条 / 本条及堆栈 / 消息内容
-            menuIndex?.let { index ->
-                val entry = entries.getOrNull(index) ?: return@let
-                val stackLines = entries.drop(index + 1).takeWhile { it.level == null }
-                LogLineActionsSheet(
-                    hasStack = stackLines.isNotEmpty(),
-                    onCopyLine = {
-                        copyLog(entry.raw)
-                        copiedIndex = index
-                        menuIndex = null
-                    },
-                    onCopyWithStack = {
-                        copyLog((listOf(entry) + stackLines).joinToString("\n") { it.raw })
-                        copiedIndex = index
-                        menuIndex = null
-                    },
-                    onCopyMessage = {
-                        copyLog(entry.message)
-                        copiedIndex = index
-                        menuIndex = null
-                    },
-                    onDismiss = { menuIndex = null }
-                )
-            }
         }
     }
 }
 
-/** 单条日志行：等级徽章（定宽对齐）+ 时间/tag/消息分色拼接，非日志行（堆栈续行/文件头标记）整行灰色。 */
-@OptIn(ExperimentalFoundationApi::class)
+/** 应用日志筛选胶囊行：等级快捷过滤 + 动态 MCP / Tag 过滤徽章。 */
 @Composable
-private fun LogLine(
-    entry: LogEntry,
-    copied: Boolean,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit
+private fun AppFilterChipsRow(
+    levelFilter: LogLevelFilter,
+    onSelectLevelFilter: (LogLevelFilter) -> Unit,
+    mcpServerName: String?,
+    onClearMcpFilter: () -> Unit,
+    tagFilter: String?,
+    onClearTagFilter: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(horizontal = Spacing.md, vertical = 3.dp),
-        verticalAlignment = Alignment.Top
+        modifier = modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        if (entry.level != null) {
-            LogBadge(level = entry.level)
-        } else {
-            Spacer(Modifier.width(56.dp))
-        }
-        Spacer(Modifier.width(Spacing.sm))
-        Text(
-            text = entry.displayText(),
-            style = MaterialTheme.typography.bodySmall.copy(
-                fontFamily = FontFamily.Monospace,
-                fontSize = 11.sp,
-                lineHeight = 16.sp
-            ),
-            color = if (entry.level == null) {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            } else {
-                MaterialTheme.colorScheme.onSurface
-            },
-            modifier = Modifier.weight(1f)
+        FilterPillChip(
+            label = stringResource(R.string.log_filter_all),
+            selected = levelFilter == LogLevelFilter.ALL,
+            accentColor = MaterialTheme.colorScheme.primary,
+            onClick = { onSelectLevelFilter(LogLevelFilter.ALL) }
         )
-        if (copied) {
-            Icon(
-                FeatherIcons.Check,
-                contentDescription = stringResource(R.string.log_copied),
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier
-                    .padding(start = Spacing.xs, top = 2.dp)
-                    .size(14.dp)
+        FilterPillChip(
+            label = stringResource(R.string.log_filter_error),
+            selected = levelFilter == LogLevelFilter.ERROR,
+            accentColor = LogLevelColors.Error,
+            onClick = { onSelectLevelFilter(LogLevelFilter.ERROR) }
+        )
+        FilterPillChip(
+            label = stringResource(R.string.log_filter_warn_plus),
+            selected = levelFilter == LogLevelFilter.WARN_PLUS,
+            accentColor = LogLevelColors.Warn,
+            onClick = { onSelectLevelFilter(LogLevelFilter.WARN_PLUS) }
+        )
+        FilterPillChip(
+            label = stringResource(R.string.log_filter_info_plus),
+            selected = levelFilter == LogLevelFilter.INFO_PLUS,
+            accentColor = LogLevelColors.Info,
+            onClick = { onSelectLevelFilter(LogLevelFilter.INFO_PLUS) }
+        )
+        if (!mcpServerName.isNullOrBlank()) {
+            RemovableFilterChip(
+                label = stringResource(R.string.log_mcp_prefix, mcpServerName),
+                onClear = onClearMcpFilter
+            )
+        }
+        if (!tagFilter.isNullOrBlank()) {
+            RemovableFilterChip(
+                label = stringResource(R.string.log_tag_prefix, tagFilter),
+                onClear = onClearTagFilter
             )
         }
     }
 }
 
-/** 等级徽章：固定宽度、等级色浅底 + 深色文字，logcat 风格。 */
+/** AI 请求日志筛选胶囊行：全部 / 仅失败。 */
 @Composable
-private fun LogBadge(level: LogLevel) {
-    val color = logLevelColor(level)
-    Box(
-        modifier = Modifier
-            .width(56.dp)
-            .background(color.copy(alpha = 0.14f), RoundedCornerShape(4.dp))
-            .padding(vertical = 2.dp),
-        contentAlignment = Alignment.Center
+private fun AiFilterChipsRow(
+    errorsOnly: Boolean,
+    errorCount: Int,
+    onSelectErrorsOnly: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        FilterPillChip(
+            label = stringResource(R.string.log_filter_all),
+            selected = !errorsOnly,
+            accentColor = MaterialTheme.colorScheme.primary,
+            onClick = { onSelectErrorsOnly(false) }
+        )
+        FilterPillChip(
+            label = if (errorCount > 0) {
+                "${stringResource(R.string.log_filter_errors_only)} ($errorCount)"
+            } else {
+                stringResource(R.string.log_filter_errors_only)
+            },
+            selected = errorsOnly,
+            accentColor = LogLevelColors.Error,
+            onClick = { onSelectErrorsOnly(true) }
+        )
+    }
+}
+
+@Composable
+private fun FilterPillChip(
+    label: String,
+    selected: Boolean,
+    accentColor: Color,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(Radius.pill),
+        color = if (selected) accentColor.copy(alpha = 0.16f) else MaterialTheme.semanticColors.cardSurface,
+        border = if (selected) BorderStroke(0.5.dp, accentColor.copy(alpha = 0.4f)) else null
     ) {
         Text(
-            text = level.name,
-            style = MaterialTheme.typography.labelSmall.copy(
-                fontSize = 9.sp,
-                fontWeight = FontWeight.SemiBold
-            ),
-            color = color,
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (selected) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
             maxLines = 1
         )
     }
 }
 
-/** 复制按钮：胶囊样式对齐搜索框，点击复制后短暂切换为对勾。 */
 @Composable
-private fun CopyLogButton(text: String, enabled: Boolean) {
+private fun RemovableFilterChip(
+    label: String,
+    onClear: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(Radius.pill),
+        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1
+            )
+            Spacer(Modifier.width(2.dp))
+            Icon(
+                FeatherIcons.X,
+                contentDescription = stringResource(R.string.log_clear_filter),
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .size(16.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onClear)
+                    .padding(2.dp)
+            )
+        }
+    }
+}
+
+/** 放在筛选行最右侧的紧凑复制按钮。 */
+@Composable
+private fun CompactCopyButton(text: String, enabled: Boolean) {
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
     var copied by remember { mutableStateOf(false) }
@@ -484,7 +647,6 @@ private fun CopyLogButton(text: String, enabled: Boolean) {
             copied = false
         }
     }
-    val idleColor = MaterialTheme.semanticColors.capsuleSurface
     Surface(
         onClick = {
             if (enabled) {
@@ -494,28 +656,90 @@ private fun CopyLogButton(text: String, enabled: Boolean) {
                 }
             }
         },
-        shape = RoundedCornerShape(50),
-        color = when {
-            copied -> MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
-            enabled -> idleColor
-            else -> idleColor.copy(alpha = 0.5f)
-        }
-    ) {
-        Icon(
-            imageVector = if (copied) FeatherIcons.Check else FeatherIcons.Copy,
-            contentDescription = stringResource(if (copied) R.string.log_copied else R.string.log_copy),
-            tint = if (copied) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier
-                .padding(12.dp)
-                .size(18.dp)
+        shape = RoundedCornerShape(Radius.pill),
+        color = if (copied) {
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+        } else {
+            MaterialTheme.semanticColors.cardSurface
+        },
+        border = BorderStroke(
+            0.5.dp,
+            if (copied) MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
+            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
         )
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(
+                imageVector = if (copied) FeatherIcons.Check else FeatherIcons.Copy,
+                contentDescription = stringResource(if (copied) R.string.log_copied else R.string.log_copy),
+                tint = when {
+                    copied -> MaterialTheme.colorScheme.primary
+                    enabled -> MaterialTheme.colorScheme.onSurfaceVariant
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                },
+                modifier = Modifier.size(13.dp)
+            )
+            Text(
+                text = stringResource(if (copied) R.string.log_copied else R.string.log_copy),
+                style = MaterialTheme.typography.labelSmall,
+                color = when {
+                    copied -> MaterialTheme.colorScheme.primary
+                    enabled -> MaterialTheme.colorScheme.onSurfaceVariant
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                },
+                maxLines = 1
+            )
+        }
     }
 }
 
-/** 日志等级底部面板：6 级单选列表，选中项右侧对勾，底部附文件位置说明。 */
+@Composable
+internal fun CompactToggleChip(
+    label: String,
+    active: Boolean,
+    dotColor: Color? = null,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(Radius.pill),
+        color = if (active) {
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+        } else {
+            MaterialTheme.semanticColors.capsuleSurface
+        }
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (dotColor != null) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .background(dotColor, CircleShape)
+                )
+                Spacer(Modifier.width(4.dp))
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+/** 精简版日志等级底部面板：仅保留标题与 6 级单选列表（移除冗长说明与底部路径）。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun LogLevelSheet(
+internal fun LogLevelSheet(
     current: LogLevel,
     onSelect: (LogLevel) -> Unit,
     onDismiss: () -> Unit
@@ -535,12 +759,6 @@ private fun LogLevelSheet(
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface
-            )
-            Text(
-                text = stringResource(R.string.log_level_desc),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = Spacing.xs)
             )
             Spacer(Modifier.height(Spacing.sm))
             LogLevel.entries.forEach { level ->
@@ -573,26 +791,23 @@ private fun LogLevelSheet(
                     }
                 }
             }
-            Spacer(Modifier.height(Spacing.sm))
-            Text(
-                text = stringResource(R.string.log_file_location),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
-                modifier = Modifier.padding(bottom = Spacing.xl)
-            )
+            Spacer(Modifier.height(Spacing.xl))
         }
     }
 }
 
-/** 日志文件底部面板：日期列表可滚动选择，选中项右侧对勾。 */
+/** 升级版日志文件底部面板：显示文件体积、副标题与内嵌二次确认的单文件删除。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun LogFileSheet(
-    files: List<String>,
+    files: List<LogFileItem>,
     selectedFileName: String?,
     onSelect: (String) -> Unit,
+    onDelete: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    var pendingDeleteFile by remember { mutableStateOf<String?>(null) }
+
     AdaptiveModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -611,32 +826,82 @@ private fun LogFileSheet(
                 color = MaterialTheme.colorScheme.onSurface
             )
             Spacer(Modifier.height(Spacing.sm))
-            files.forEach { fileName ->
-                val selected = fileName == selectedFileName
+            files.forEach { item ->
+                val selected = item.fileName == selectedFileName
+                val confirming = pendingDeleteFile == item.fileName
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { onSelect(fileName) }
-                        .padding(vertical = 13.dp),
+                        .clickable {
+                            pendingDeleteFile = null
+                            onSelect(item.fileName)
+                        }
+                        .padding(vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = fileName.removePrefix("log-").removeSuffix(".txt"),
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = if (selected) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = item.displayName,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = if (selected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val meta = buildString {
+                            append(formatLogSize(item.sizeBytes))
+                            item.subLabel?.let { append(" · ").append(it) }
+                        }
+                        Text(
+                            text = meta,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                     if (selected) {
                         Icon(
                             FeatherIcons.Check,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier
+                                .padding(horizontal = Spacing.xs)
+                                .size(18.dp)
                         )
+                    }
+                    if (confirming) {
+                        Surface(
+                            onClick = {
+                                pendingDeleteFile = null
+                                onDelete(item.fileName)
+                            },
+                            shape = RoundedCornerShape(Radius.pill),
+                            color = MaterialTheme.colorScheme.error.copy(alpha = 0.14f)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.log_delete_file_confirm),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    } else {
+                        IconButton(
+                            onClick = { pendingDeleteFile = item.fileName },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                FeatherIcons.Trash2,
+                                contentDescription = stringResource(R.string.log_delete_file),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -645,86 +910,60 @@ private fun LogFileSheet(
     }
 }
 
-/** 日志行长按操作面板：自定义复制范围（本条 / 本条及堆栈 / 仅消息内容）。 */
-@OptIn(ExperimentalMaterial3Api::class)
+/** 可自由框选的日志完整详情弹窗。 */
 @Composable
-private fun LogLineActionsSheet(
-    hasStack: Boolean,
-    onCopyLine: () -> Unit,
-    onCopyWithStack: () -> Unit,
-    onCopyMessage: () -> Unit,
+internal fun LogDetailDialog(
+    text: String,
+    onCopy: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    AdaptiveModalBottomSheet(
+    AlertDialog(
         onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = MaterialTheme.colorScheme.surface
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = Spacing.lg)
-        ) {
+        title = {
             Text(
-                text = stringResource(R.string.log_copy_menu_title),
+                text = stringResource(R.string.log_detail_title),
                 style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface
+                fontWeight = FontWeight.Bold
             )
-            Spacer(Modifier.height(Spacing.sm))
-            LogActionRow(
-                icon = FeatherIcons.Copy,
-                title = stringResource(R.string.log_copy_line),
-                onClick = onCopyLine
-            )
-            if (hasStack) {
-                LogActionRow(
-                    icon = FeatherIcons.FileText,
-                    title = stringResource(R.string.log_copy_with_stack),
-                    onClick = onCopyWithStack
-                )
+        },
+        text = {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(340.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                SelectionContainer {
+                    Text(
+                        text = text,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp
+                        ),
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
             }
-            LogActionRow(
-                icon = FeatherIcons.MessageSquare,
-                title = stringResource(R.string.log_copy_message),
-                onClick = onCopyMessage
-            )
-            Spacer(Modifier.height(Spacing.xl))
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                onCopy()
+                onDismiss()
+            }) {
+                Text(stringResource(R.string.log_copy))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.common_close))
+            }
         }
-    }
-}
-
-/** 操作面板行：左侧图标 + 标题，整行可点击。 */
-@Composable
-private fun LogActionRow(
-    icon: ImageVector,
-    title: String,
-    onClick: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(vertical = 14.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(18.dp)
-        )
-        Spacer(Modifier.width(Spacing.md))
-        Text(
-            text = title,
-            style = MaterialTheme.typography.bodyLarge,
-            color = MaterialTheme.colorScheme.onSurface
-        )
-    }
+    )
 }
 
 /** 等级主题色：统一使用 LogLevelColors 调色板。 */
-private fun logLevelColor(level: LogLevel): Color = when (level) {
+internal fun logLevelColor(level: LogLevel): Color = when (level) {
     LogLevel.VERBOSE -> LogLevelColors.Verbose
     LogLevel.DEBUG -> LogLevelColors.Debug
     LogLevel.INFO -> LogLevelColors.Info
@@ -733,55 +972,34 @@ private fun logLevelColor(level: LogLevel): Color = when (level) {
     LogLevel.NONE -> LogLevelColors.None
 }
 
-/** 解析后的一条日志。level 为 null 表示非标准日志行（堆栈续行、文件头重置标记等）。 */
-private data class LogEntry(
-    val level: LogLevel?,
-    val time: String?,
-    val tag: String?,
-    val message: String,
-    val raw: String
-)
-
-/** 与 [com.aicode.core.util.FileLogger] 落盘格式匹配：`yyyy-MM-dd HH:mm:ss.SSS LEVEL [TAG] message`。 */
-private val LOG_LINE_REGEX = Regex(
-    """^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}) (VERBOSE|DEBUG|INFO|WARN|ERROR)(?: \[([^\]]*)\])? (.*)$"""
-)
-
-/** 把日志文本解析为行列表：标准日志行拆出等级/时间/tag/消息，其余行原样保留（堆栈续行、重置标记）。 */
-private fun parseLogLines(content: String): List<LogEntry> {
-    val result = ArrayList<LogEntry>()
-    for (line in content.lineSequence()) {
-        val match = LOG_LINE_REGEX.matchEntire(line)
-        if (match != null) {
-            result.add(
-                LogEntry(
-                    level = LogLevel.valueOf(match.groupValues[2]),
-                    time = match.groupValues[1],
-                    tag = match.groupValues[3].takeIf { it.isNotEmpty() },
-                    message = match.groupValues[4],
-                    raw = line
-                )
+/** 把关键字所有忽略大小写匹配的高亮样式叠加到已有 [AnnotatedString] 上。 */
+internal fun highlightQueryText(
+    source: AnnotatedString,
+    query: String,
+    highlightColor: Color
+): AnnotatedString {
+    if (query.isBlank()) return source
+    val text = source.text
+    var idx = text.indexOf(query, ignoreCase = true)
+    if (idx < 0) return source
+    return buildAnnotatedString {
+        append(source)
+        while (idx >= 0) {
+            addStyle(
+                style = SpanStyle(
+                    background = highlightColor,
+                    fontWeight = FontWeight.SemiBold
+                ),
+                start = idx,
+                end = idx + query.length
             )
-        } else {
-            result.add(LogEntry(level = null, time = null, tag = null, message = line, raw = line))
+            idx = text.indexOf(query, startIndex = idx + query.length, ignoreCase = true)
         }
     }
-    return result
 }
 
-/** 日志行显示文本：时间灰、tag 蓝灰、消息主题色；非标准行整行原样。 */
-private fun LogEntry.displayText(): AnnotatedString {
-    val level = level ?: return AnnotatedString(raw)
-    return buildAnnotatedString {
-        withStyle(SpanStyle(color = Color(0xFF9CA3AF))) {
-            append(time ?: "")
-            append(" ")
-        }
-        if (tag != null) {
-            withStyle(SpanStyle(color = Color(0xFF94A3B8))) {
-                append("[$tag] ")
-            }
-        }
-        append(message)
-    }
+internal fun formatLogSize(bytes: Long): String = when {
+    bytes < 1024L -> "${bytes}B"
+    bytes < 1024L * 1024L -> "${bytes / 1024L}KB"
+    else -> String.format(java.util.Locale.US, "%.1fMB", bytes / (1024.0 * 1024.0))
 }

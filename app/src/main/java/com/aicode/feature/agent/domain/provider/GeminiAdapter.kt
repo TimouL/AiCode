@@ -9,6 +9,8 @@ import com.aicode.feature.agent.domain.model.ReasoningWire
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.ToolCall
 import com.aicode.feature.agent.domain.tool.modelToolResultText
+import com.aicode.feature.settings.domain.model.DEFAULT_PROVIDER_MAX_CONCURRENT_REQUESTS
+import com.aicode.feature.settings.domain.model.ProviderKey
 import com.google.gson.JsonParser
 import com.google.gson.JsonObject
 import javax.inject.Inject
@@ -17,9 +19,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.channels.ProducerScope
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.FlowCollector
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -30,12 +34,15 @@ class GeminiAdapter @Inject constructor(
 ) : AIProvider {
 
     override var apiKey = ""
+    override var keyEntry: ProviderKey? = null
     override var keySwitcher: (suspend (Throwable, String, Set<String>) -> KeySwitchOutcome?)? = null
     override var baseUrl = "https://generativelanguage.googleapis.com/"
     override var useFullUrl = false
     override var useResponseApi = false
     override var model = "gemini-1.5-flash"
     override var providerId = ""
+    override var requestConcurrencyLimiter: ProviderRequestConcurrencyLimiter? = null
+    override var maxConcurrentRequests: Int = DEFAULT_PROVIDER_MAX_CONCURRENT_REQUESTS
     override var logSessionId: String? = null
     override var firstByteTimeoutMs: Long = FIRST_BYTE_TIMEOUT_MS
     override var streamIdleTimeoutMs: Long = 0L
@@ -71,11 +78,37 @@ class GeminiAdapter @Inject constructor(
         return if (stream) "$url?alt=sse" else url
     }
 
+    /**
+     * 原生 generateContent 端点。用户可能把 baseUrl 直接填到模型名（如 `.../models/gemini-2.5-pro`），
+     * 此时只追加操作名，不再拼 `v1beta/models/{model}`。
+     * 按当前 [baseUrl] 现算：多 Key 模式下每条 Key 可带自己的地址，切 Key 后地址会变。
+     */
+    private fun resolveGenerateContentUrl(stream: Boolean): String {
+        if (useFullUrl) return baseUrl
+        val operation = if (stream) ":streamGenerateContent?alt=sse" else ":generateContent"
+        return if (baseUrl.trimEnd('/').endsWith(model)) {
+            baseUrl.trimEnd('/') + operation
+        } else {
+            joinUrl(baseUrl, "v1beta/models/$model$operation")
+        }
+    }
+
     override suspend fun complete(
         systemPrompt: String,
         messages: List<AgentMessage>,
         tools: List<AgentTool>,
-        reasoningEffort: String?
+        reasoningEffort: String?,
+        fastMode: Boolean
+    ): AIResponse = withRequestPermit {
+        completeRequest(systemPrompt, messages, tools, reasoningEffort, fastMode)
+    }
+
+    private suspend fun completeRequest(
+        systemPrompt: String,
+        messages: List<AgentMessage>,
+        tools: List<AgentTool>,
+        reasoningEffort: String?,
+        fastMode: Boolean
     ): AIResponse {
         if (useResponseApi) {
             return completeViaInteractions(systemPrompt, messages, tools, reasoningEffort)
@@ -83,25 +116,16 @@ class GeminiAdapter @Inject constructor(
 
         val request = buildRequestBody(systemPrompt, messages, tools, reasoningEffort)
 
-        val url = if (useFullUrl) {
-            baseUrl
-        } else {
-            val path = if (baseUrl.trimEnd('/').endsWith(model)) {
-                baseUrl.trimEnd('/') + ":generateContent"
-            } else {
-                joinUrl(baseUrl, "v1beta/models/$model:generateContent")
-            }
-            path
-        }
+        val url = resolveGenerateContentUrl(stream = false)
         val seq = AILogger.logRequest(logSessionId, "Gemini", model, "POST", url, request)
 
-        val triedKeys = mutableSetOf(apiKey)
+        val triedKeys = mutableSetOf(currentKeyId())
         val response = try {
             retryStaircase(
                 maxRetries = maxNetworkRetries,
                 onKeyFailure = { e, _ -> switchKeyOnFailure(e, triedKeys) != null }
             ) {
-                api.generateContent(url = url, apiKey = apiKey, extraHeaders = extraHeaders(), request = request)
+                api.generateContent(url = resolveGenerateContentUrl(stream = false), apiKey = apiKey, extraHeaders = extraHeaders(), request = request)
             }
         } catch (e: CancellationException) {
             throw e
@@ -185,41 +209,53 @@ class GeminiAdapter @Inject constructor(
         )
     }
 
+    // 必须用 channelFlow + send（而非 flow + emit）：首字节超时靠取消 attempt 作用域实现，
+    // 取消信号可能落在挂起的 emit 上；flow{} 里恢复后再次 emit（如 Retrying/KeySwitched）会触发
+    // kotlinx.coroutines 的 Flow 异常透明性违规（IllegalStateException），channel 的 send 不受该检查约束。
     override fun completeStream(
         systemPrompt: String,
         messages: List<AgentMessage>,
         tools: List<AgentTool>,
-        reasoningEffort: String?
+        reasoningEffort: String?,
+        fastMode: Boolean,
+        httpContext: AgentHttpRequestContext?
     ): Flow<AIStreamChunk> = flow {
+        withRequestPermit(
+            onQueued = { emit(AIStreamChunk.RequestQueued(it)) },
+            onAdmitted = { emit(AIStreamChunk.RequestStarted) }
+        ) {
+            emitAll(completeStreamRequest(systemPrompt, messages, tools, reasoningEffort, fastMode, httpContext))
+        }
+    }
+
+    private fun completeStreamRequest(
+        systemPrompt: String,
+        messages: List<AgentMessage>,
+        tools: List<AgentTool>,
+        reasoningEffort: String?,
+        fastMode: Boolean,
+        httpContext: AgentHttpRequestContext?
+    ): Flow<AIStreamChunk> = channelFlow {
         if (useResponseApi) {
-            streamViaInteractions(systemPrompt, messages, tools, reasoningEffort)
-            return@flow
+            streamViaInteractions(systemPrompt, messages, tools, reasoningEffort, httpContext)
+            return@channelFlow
         }
 
         val request = buildRequestBody(systemPrompt, messages, tools, reasoningEffort)
 
-        val url = if (useFullUrl) {
-            baseUrl
-        } else {
-            val path = if (baseUrl.trimEnd('/').endsWith(model)) {
-                baseUrl.trimEnd('/') + ":streamGenerateContent?alt=sse"
-            } else {
-                joinUrl(baseUrl, "v1beta/models/$model:streamGenerateContent?alt=sse")
-            }
-            path
-        }
+        val url = resolveGenerateContentUrl(stream = true)
         
         val seq = AILogger.logRequest(logSessionId, "Gemini", model, "POST", url, request)
         val sseLog = AILogger.beginRawSse(logSessionId, "Gemini", seq)
 
         try {
-            val triedKeys = mutableSetOf(apiKey)
+            val triedKeys = mutableSetOf(currentKeyId())
             streamWithStaircaseRetry(
                 maxRetries = maxNetworkRetries,
                 onKeyFailure = { e, canRetry ->
                     val outcome = switchKeyOnFailure(e, triedKeys)
                     if (outcome != null && canRetry) {
-                        emit(AIStreamChunk.KeySwitched(outcome.newIndex, outcome.total))
+                        send(AIStreamChunk.KeySwitched(outcome.newIndex, outcome.total))
                         true
                     } else false
                 },
@@ -236,7 +272,7 @@ class GeminiAdapter @Inject constructor(
                 var streamOutputTokens = 0
                 var streamCachedInputTokens = 0
 
-                val body = firstContent.awaitBody(api.streamGenerateContent(url = url, apiKey = apiKey, extraHeaders = extraHeaders(), request = request))
+                val body = firstContent.awaitBody(api.streamGenerateContent(url = resolveGenerateContentUrl(stream = true), apiKey = apiKey, extraHeaders = extraHeaders(), request = request, httpContext = httpContext))
 
                 body.use { rb ->
                     firstContent.attach { rb.close() }
@@ -291,12 +327,12 @@ class GeminiAdapter @Inject constructor(
                                                     // 思考增量：仅 UI 实时展示，不计入正文、不计入正文（不落库，重试时可安全重新流出）
                                                     firstContent.receivedContent()
                                                     onContent()
-                                                    emit(AIStreamChunk.ReasoningDelta(text))
+                                                    send(AIStreamChunk.ReasoningDelta(text))
                                                 } else {
                                                     textBuilder.append(text)
                                                     firstContent.receivedContent()
                                                     onContent()
-                                                    emit(AIStreamChunk.TextDelta(text))
+                                                    send(AIStreamChunk.TextDelta(text))
                                                 }
                                             }
                                         }
@@ -309,7 +345,7 @@ class GeminiAdapter @Inject constructor(
                                             val fnCall = part.getAsJsonObject("functionCall")
                                             val name = fnCall.get("name")?.asString ?: ""
                                             // 工具名一出现就通知 UI，把「正在思考」换成具体场景
-                                            if (name.isNotEmpty()) emit(AIStreamChunk.ToolCallDeclared(name))
+                                            if (name.isNotEmpty()) send(AIStreamChunk.ToolCallDeclared(name))
                                             val callId = fnCall.get("id")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotBlank() } ?: name
                                             val argsStr = fnCall.getAsJsonObject("args")?.toString() ?: "{}"
                                             val argsJson = parseArgs(argsStr)
@@ -331,10 +367,10 @@ class GeminiAdapter @Inject constructor(
                     }
                 }
 
-                emit(AIStreamChunk.Final(AIResponse(content = textBuilder.toString(), toolCalls = toolCalls, stopReason = currentFinishReason, thinkingBlocksJson = snapshotOf(snapshotParts), inputTokens = streamInputTokens, outputTokens = streamOutputTokens, cachedInputTokens = streamCachedInputTokens, images = images)))
+                send(AIStreamChunk.Final(AIResponse(content = textBuilder.toString(), toolCalls = toolCalls, stopReason = currentFinishReason, thinkingBlocksJson = snapshotOf(snapshotParts), inputTokens = streamInputTokens, outputTokens = streamOutputTokens, cachedInputTokens = streamCachedInputTokens, images = images)))
                     }
                 },
-                onRetry = { attempt, max, error -> emit(AIStreamChunk.Retrying(attempt, max, error)) }
+                onRetry = { attempt, max, error -> send(AIStreamChunk.Retrying(attempt, max, error)) }
             )
         } catch (e: CancellationException) {
             throw e
@@ -409,17 +445,16 @@ class GeminiAdapter @Inject constructor(
         tools: List<AgentTool>,
         reasoningEffort: String?
     ): AIResponse {
-        val url = resolveInteractionsUrl(stream = false)
         val request = buildInteractionsRequest(systemPrompt, messages, tools, reasoningEffort, stream = false)
-        val seq = AILogger.logRequest(logSessionId, "Gemini", model, "POST", url, request)
+        val seq = AILogger.logRequest(logSessionId, "Gemini", model, "POST", resolveInteractionsUrl(stream = false), request)
 
-        val triedKeys = mutableSetOf(apiKey)
+        val triedKeys = mutableSetOf(currentKeyId())
         val response = try {
             retryStaircase(
                 maxRetries = maxNetworkRetries,
                 onKeyFailure = { e, _ -> switchKeyOnFailure(e, triedKeys) != null }
             ) {
-                api.createInteraction(url = url, apiKey = apiKey, extraHeaders = extraHeaders(), request = request)
+                api.createInteraction(url = resolveInteractionsUrl(stream = false), apiKey = apiKey, extraHeaders = extraHeaders(), request = request)
             }
         } catch (e: CancellationException) {
             throw e
@@ -459,25 +494,25 @@ class GeminiAdapter @Inject constructor(
      * （见 [GeminiInteractionsStreamAccumulator]），且没有 `[DONE]`：结束按 interaction 的
      * status 到终态判定，读到流尾仍未终止才算被截断。
      */
-    private suspend fun FlowCollector<AIStreamChunk>.streamViaInteractions(
+    private suspend fun ProducerScope<AIStreamChunk>.streamViaInteractions(
         systemPrompt: String,
         messages: List<AgentMessage>,
         tools: List<AgentTool>,
-        reasoningEffort: String?
+        reasoningEffort: String?,
+        httpContext: AgentHttpRequestContext?
     ) {
-        val url = resolveInteractionsUrl(stream = true)
         val request = buildInteractionsRequest(systemPrompt, messages, tools, reasoningEffort, stream = true)
-        val seq = AILogger.logRequest(logSessionId, "Gemini", model, "POST", url, request)
+        val seq = AILogger.logRequest(logSessionId, "Gemini", model, "POST", resolveInteractionsUrl(stream = true), request)
         // 原始 SSE 分批落盘（见 AILogger.beginRawSse），本轮结束在 finally 收尾。
         val sseLog = AILogger.beginRawSse(logSessionId, "Gemini", seq)
         try {
-            val triedKeys = mutableSetOf(apiKey)
+            val triedKeys = mutableSetOf(currentKeyId())
             streamWithStaircaseRetry(
                 maxRetries = maxNetworkRetries,
                 onKeyFailure = { e, canRetry ->
                     val outcome = switchKeyOnFailure(e, triedKeys)
                     if (outcome != null && canRetry) {
-                        emit(AIStreamChunk.KeySwitched(outcome.newIndex, outcome.total))
+                        send(AIStreamChunk.KeySwitched(outcome.newIndex, outcome.total))
                         true
                     } else false
                 },
@@ -486,10 +521,11 @@ class GeminiAdapter @Inject constructor(
                     val acc = GeminiInteractionsStreamAccumulator()
 
                     val body = firstContent.awaitBody(api.streamInteraction(
-                        url = url,
+                        url = resolveInteractionsUrl(stream = true),
                         apiKey = apiKey,
                         extraHeaders = extraHeaders(),
-                        request = request
+                        request = request,
+                        httpContext = httpContext
                     ))
 
                     body.use { rb ->
@@ -532,19 +568,19 @@ class GeminiAdapter @Inject constructor(
                                     is InteractionsDelta.Text -> {
                                         firstContent.receivedContent()
                                         onContent()
-                                        emit(AIStreamChunk.TextDelta(delta.text))
+                                        send(AIStreamChunk.TextDelta(delta.text))
                                     }
                                     // 思考增量仅用于 UI 展示，不计入正文；收到即说明连接已活。
                                     is InteractionsDelta.Reasoning -> {
                                         firstContent.receivedContent()
                                         onContent()
-                                        emit(AIStreamChunk.ReasoningDelta(delta.text))
+                                        send(AIStreamChunk.ReasoningDelta(delta.text))
                                     }
                                     // 工具名先于参数到达：通知 UI 提前把状态换成具体场景
                                     is InteractionsDelta.ToolCallDeclared -> {
                                         firstContent.receivedContent()
                                         onContent()
-                                        emit(AIStreamChunk.ToolCallDeclared(delta.name))
+                                        send(AIStreamChunk.ToolCallDeclared(delta.name))
                                     }
                                     null -> {}
                                 }
@@ -555,10 +591,10 @@ class GeminiAdapter @Inject constructor(
                         }
                     }
 
-                    emit(AIStreamChunk.Final(acc.toResponse()))
+                    send(AIStreamChunk.Final(acc.toResponse()))
                     }
                 },
-                onRetry = { attempt, max, error -> emit(AIStreamChunk.Retrying(attempt, max, error)) }
+                onRetry = { attempt, max, error -> send(AIStreamChunk.Retrying(attempt, max, error)) }
             )
         } catch (e: CancellationException) {
             throw e

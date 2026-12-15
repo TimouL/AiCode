@@ -36,6 +36,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -85,6 +86,8 @@ import com.aicode.R
 import com.aicode.core.theme.Brand
 import com.aicode.core.theme.Radius
 import com.aicode.core.theme.Spacing
+import com.aicode.core.theme.ThemeIcon
+import com.aicode.core.theme.ThemeIconRole
 import com.aicode.core.theme.semanticColors
 import com.aicode.core.ui.rememberImeBottomInset
 import com.aicode.feature.onboarding.domain.OnboardingStep
@@ -111,8 +114,7 @@ import com.aicode.feature.settings.domain.model.AIProviderConfig
 import com.aicode.feature.settings.domain.model.ModelMetadata
 import com.aicode.feature.settings.domain.model.modelMetadataKey
 import com.aicode.feature.settings.domain.model.ProviderDashboardState
-import com.aicode.feature.workspace.presentation.WorkspaceViewModel
-import com.aicode.feature.workspace.presentation.component.WorkspaceIconButton
+import com.aicode.feature.settings.domain.model.ProviderType
 import com.aicode.core.ui.ExpandableChevronIcon
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.AlertCircle
@@ -154,9 +156,6 @@ internal fun ChatInputBar(
     enterToSend: Boolean = false,
     onStop: () -> Unit,
     isBusy: Boolean,
-    workspaceViewModel: WorkspaceViewModel?,
-    hasRunningSessions: () -> Boolean,
-    onSwitchWorkspaceConfirmed: () -> Unit = {},
     activeProvider: AIProviderConfig?,
     providers: List<AIProviderConfig>,
     modelMetadata: Map<String, ModelMetadata>,
@@ -168,6 +167,8 @@ internal fun ChatInputBar(
     onClearGoal: () -> Unit = {},
     reasoningEffort: ReasoningEffort,
     onReasoningEffortChange: (ReasoningEffort) -> Unit,
+    fastMode: Boolean,
+    onFastModeChange: (Boolean) -> Unit,
     pendingAttachments: List<PendingUploadAttachment>,
     onRemoveAttachment: (Int) -> Unit,
     canUploadFiles: Boolean,
@@ -181,12 +182,14 @@ internal fun ChatInputBar(
     onFileMentionDismiss: () -> Unit = {},
     matchFileMentions: (String) -> List<String> = { emptyList() },
     queuedRequests: List<QueuedRequest> = emptyList(),
+    isStoppingPreviousRun: Boolean = false,
     onRemoveQueued: (String) -> Unit = {},
     onMoveQueued: (Int, Int) -> Unit = { _, _ -> },
     onEditQueued: (QueuedRequest) -> Unit = {},
     onInterjectQueued: (String) -> Unit = {},
     tokenProgress: Float = 0f,
     tokenEstimated: Boolean = false,
+    tokenEstimatePending: Boolean = false,
     dashboardState: ProviderDashboardState = ProviderDashboardState.Idle,
     onRefreshDashboard: () -> Unit = {},
     onRefreshDashboardByButton: () -> Unit = {},
@@ -439,6 +442,7 @@ internal fun ChatInputBar(
                     queuedRequests = queuedRequests,
                     sessionId = sessionId,
                     forceCollapse = forceCollapseDashboard,
+                    isStopping = isStoppingPreviousRun,
                     onRemoveQueued = onRemoveQueued,
                     onMoveQueued = onMoveQueued,
                     onEditQueued = onEditQueued,
@@ -538,8 +542,9 @@ internal fun ChatInputBar(
                             onClick = { showFullScreenInput = true },
                             modifier = Modifier.size(32.dp)
                         ) {
-                            Icon(
-                                FeatherIcons.Maximize,
+                            ThemeIcon(
+                                key = "chat.expandInput",
+                                imageVector = FeatherIcons.Maximize,
                                 contentDescription = stringResource(R.string.chat_input_expand),
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(18.dp)
@@ -558,15 +563,12 @@ internal fun ChatInputBar(
                         modifier = Modifier.weight(1f),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        val modeColor = when (currentMode) {
-                            AgentMode.PLAN -> MaterialTheme.colorScheme.primaryContainer
-                            AgentMode.AUTO -> MaterialTheme.colorScheme.error
-                            AgentMode.BUILD -> MaterialTheme.semanticColors.success
-                        }
-                        val modeTextColor = when (currentMode) {
-                            AgentMode.PLAN -> MaterialTheme.colorScheme.onPrimaryContainer
-                            AgentMode.AUTO -> MaterialTheme.colorScheme.onError
-                            AgentMode.BUILD -> MaterialTheme.semanticColors.onSuccess
+                        val colors = MaterialTheme.colorScheme
+                        val semantic = MaterialTheme.semanticColors
+                        val (modeColor, modeTextColor) = when (currentMode) {
+                            AgentMode.PLAN -> colors.primaryContainer to colors.onPrimaryContainer
+                            AgentMode.AUTO -> semantic.warningContainer to semantic.onWarningContainer
+                            AgentMode.BUILD -> semantic.successContainer to semantic.onSuccessContainer
                         }
                         Surface(
                             shape = RoundedCornerShape(16.dp),
@@ -610,28 +612,21 @@ internal fun ChatInputBar(
                             modifier = Modifier.onboardingTarget(OnboardingStep.OPEN_MODEL_PICKER)
                         )
 
-                        if (workspaceViewModel != null) {
-                            WorkspaceIconButton(
-                                viewModel = workspaceViewModel,
-                                hasRunningSessions = hasRunningSessions,
-                                onSwitchConfirmed = onSwitchWorkspaceConfirmed,
-                                modifier = Modifier.size(36.dp),
-                                iconSize = 20.dp
-                            )
-                        }
-
                         // 思考能力与实际请求同源：已知就只列真实档位，未知（中转站改名 / 自定义模型）
                         // 才退回全部档位并由弹层标注「可能不生效」。
                         val capability = reasoningCapabilityOf(activeProvider, activeProvider?.effectiveModel.orEmpty(), modelMetadata)
                         val hasReasoningControl = !capability.isKnown ||
                             capability.levels.isNotEmpty() || capability.canDisable
-                        if (hasReasoningControl) {
+                        if (hasReasoningControl || activeProvider?.type == ProviderType.OPENAI) {
                             ReasoningEffortSelector(
                                 effort = reasoningEffort,
                                 capability = capability,
                                 protocol = activeProvider?.let { reasoningProtocolOf(it) } ?: ReasoningProtocol.OPENAI_CHAT,
                                 model = activeProvider?.effectiveModel.orEmpty(),
                                 onChange = onReasoningEffortChange,
+                                fastMode = fastMode,
+                                showFastMode = activeProvider?.type == ProviderType.OPENAI,
+                                onFastModeChange = onFastModeChange,
                                 enabled = !isBusy
                             )
                         }
@@ -639,10 +634,11 @@ internal fun ChatInputBar(
                     UploadIconButton(
                         enabled = !isBusy,
                         icon = FeatherIcons.Plus,
+                        iconKey = "chat.add",
                         contentDescription = stringResource(R.string.chat_add_attachment),
                         onClick = { showAttachmentSheet = true }
                     )
-                    SendButton(canSend = canSend, hasContent = hasContent, isBusy = isBusy, tokenProgress = tokenProgress, tokenEstimated = tokenEstimated, onSend = onSend, onStop = onStop)
+                    SendButton(canSend = canSend, hasContent = hasContent, isBusy = isBusy, tokenProgress = tokenProgress, tokenEstimated = tokenEstimated, tokenEstimatePending = tokenEstimatePending, onSend = onSend, onStop = onStop)
                 }
             }
         }
@@ -739,8 +735,9 @@ private fun FullScreenInputDialog(
                         modifier = Modifier.weight(1f)
                     )
                     IconButton(onClick = onDismiss) {
-                        Icon(
-                            FeatherIcons.Minimize,
+                        ThemeIcon(
+                            key = "chat.collapseInput",
+                            imageVector = FeatherIcons.Minimize,
                             contentDescription = stringResource(R.string.common_collapse_action),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -779,6 +776,7 @@ internal fun UploadIconButton(
     enabled: Boolean,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     contentDescription: String,
+    iconKey: String? = null,
     onClick: () -> Unit
 ) {
     IconButton(
@@ -786,12 +784,23 @@ internal fun UploadIconButton(
         enabled = enabled,
         modifier = Modifier.size(36.dp)
     ) {
-        Icon(
-            icon,
-            contentDescription = contentDescription,
-            tint = if (enabled) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f),
-            modifier = Modifier.size(20.dp)
-        )
+        val tint = MaterialTheme.colorScheme.onSurfaceVariant
+        if (iconKey != null && enabled) {
+            ThemeIcon(
+                key = iconKey,
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = tint,
+                modifier = Modifier.size(20.dp)
+            )
+        } else {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = if (enabled) tint else tint.copy(alpha = 0.38f),
+                modifier = Modifier.size(20.dp)
+            )
+        }
     }
 }
 
@@ -802,25 +811,27 @@ internal fun SendButton(
     isBusy: Boolean,
     tokenProgress: Float,
     tokenEstimated: Boolean,
+    tokenEstimatePending: Boolean,
     onSend: () -> Unit,
     onStop: () -> Unit
 ) {
     // AI 工作中：输入框为空显示停止按钮；有内容显示橙色发送（消息排队发送）；空闲时按常规发送按钮
     val showStop = isBusy && !hasContent
     val clickable = showStop || canSend
+    val colors = MaterialTheme.colorScheme
     val buttonColor = when {
-        showStop -> MaterialTheme.colorScheme.error
+        showStop -> colors.error
         isBusy -> Brand.Orange
-        canSend -> MaterialTheme.semanticColors.success
-        else -> MaterialTheme.colorScheme.surfaceVariant
+        canSend -> colors.primary
+        else -> colors.onSurface.copy(alpha = 0.08f)
     }
-    // 前景色相对按钮底色而非主题：深色主题下的亮绿底用主题 onSurface（近白）会看不清。
+    // 相对亮度约 0.18 时黑白前景的对比度相等，不用 App 明暗模式判断按钮图标颜色。
     val iconTint = when {
-        !clickable -> MaterialTheme.colorScheme.onSurfaceVariant
-        buttonColor.luminance() > 0.5f -> Color(0xFF1C1C1E)
+        !clickable -> colors.onSurface.copy(alpha = 0.38f)
+        buttonColor.luminance() >= 0.18f -> Color.Black
         else -> Color.White
     }
-    val arcColor = buttonColor.copy(alpha = 0.85f)
+    val arcColor = (if (clickable) buttonColor else colors.onSurfaceVariant).copy(alpha = 0.85f)
     val clampedProgress = tokenProgress.coerceIn(0f, 1f)
     Box(
         modifier = Modifier
@@ -828,7 +839,14 @@ internal fun SendButton(
             .size(44.dp),
         contentAlignment = Alignment.Center
     ) {
-        if (clampedProgress > 0f) {
+        if (tokenEstimatePending) {
+            val pendingLabel = stringResource(R.string.chat_context_usage_calculating)
+            CircularProgressIndicator(
+                modifier = Modifier.size(44.dp).semantics { contentDescription = pendingLabel },
+                color = arcColor,
+                strokeWidth = 3.dp
+            )
+        } else if (clampedProgress > 0f) {
             val usageLabel = stringResource(
                 if (tokenEstimated) R.string.chat_context_usage_estimated else R.string.chat_context_usage,
                 (clampedProgress * 100).toInt()
@@ -861,19 +879,21 @@ internal fun SendButton(
                 .clickable(enabled = clickable, onClick = if (showStop) onStop else onSend),
             contentAlignment = Alignment.Center
         ) {
-            if (showStop) {
+            if (isBusy) {
                 Icon(
-                    FeatherIcons.Square,
-                    contentDescription = stringResource(R.string.chat_stop),
+                    imageVector = if (showStop) FeatherIcons.Square else FeatherIcons.ArrowUp,
+                    contentDescription = stringResource(if (showStop) R.string.chat_stop else R.string.chat_send),
                     tint = iconTint,
                     modifier = Modifier.size(18.dp)
                 )
             } else {
-                Icon(
-                    FeatherIcons.ArrowUp,
+                ThemeIcon(
+                    key = "chat.idleSend",
+                    imageVector = FeatherIcons.ArrowUp,
                     contentDescription = stringResource(R.string.chat_send),
                     tint = iconTint,
-                    modifier = Modifier.size(18.dp)
+                    modifier = Modifier.size(18.dp),
+                    role = if (canSend) ThemeIconRole.NORMAL else ThemeIconRole.MUTED
                 )
             }
         }
@@ -961,10 +981,20 @@ internal fun ToolPermissionPanel(
                             )
                         }
                     }
-                    if (sessionTitle.isNotBlank()) {
+                    if (request.origin == PendingToolPermission.ORIGIN_PLUGIN_PERMISSION) {
+                        Text(
+                            text = stringResource(R.string.chat_perm_plugin_source, request.pluginName.orEmpty(), request.pluginId.orEmpty()),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    val permissionSessionTitle = sessionTitle.ifBlank {
+                        if (request.origin == PendingToolPermission.ORIGIN_PLUGIN_PERMISSION) request.sessionId else ""
+                    }
+                    if (permissionSessionTitle.isNotBlank()) {
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            text = stringResource(R.string.chat_perm_session_label, sessionTitle),
+                            text = stringResource(R.string.chat_perm_session_label, permissionSessionTitle),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -1049,7 +1079,7 @@ internal fun ToolPermissionPanel(
                             modifier = Modifier.weight(1f),
                             tone = AgentActionTone.Danger
                         )
-                        AgentActionButton(
+                        if (request.origin != PendingToolPermission.ORIGIN_PLUGIN_PERMISSION) AgentActionButton(
                             text = stringResource(R.string.chat_perm_always_allow),
                             onClick = { onChoice(PermissionChoice.ALWAYS) },
                             modifier = Modifier.weight(1f),

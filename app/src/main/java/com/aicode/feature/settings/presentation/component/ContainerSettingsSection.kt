@@ -90,6 +90,9 @@ import com.aicode.core.ui.SwipeToDeleteRow
 import com.aicode.core.theme.Spacing
 import com.aicode.core.theme.semanticColors
 import com.aicode.feature.agent.domain.container.ContainerProfile
+import com.aicode.feature.agent.domain.container.ContainerRuntime
+import com.aicode.feature.agent.domain.container.ExecutionBackend
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
 import com.aicode.feature.agent.domain.container.RootfsSource
 import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.DEFAULT_REMOTE_WORKSPACE_ROOT
@@ -98,6 +101,7 @@ import com.aicode.feature.workspace.domain.model.RemoteConnection
 import com.aicode.feature.workspace.domain.model.RemoteProtocol
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.Check
+import compose.icons.feathericons.Cpu
 import compose.icons.feathericons.Edit3
 import compose.icons.feathericons.HardDrive
 import compose.icons.feathericons.Plus
@@ -127,11 +131,13 @@ internal fun ContainerSection(
     showAddSheetExternal: Boolean = false,
     onDismissAddSheet: () -> Unit = {},
     onSelect: (String) -> Unit,
+    pluginBackends: List<ExecutionBackend> = emptyList(),
+    activeBackendId: String = ExecutionBackendRegistry.BUILTIN_LOCAL_PROOT_ID,
+    onSelectPluginBackend: (String) -> Unit = {},
     onSetDefaultContainer: (String) -> Unit = {},
     onSaveCustom: (ContainerProfile) -> Unit,
     onEditCustom: (ContainerProfile) -> Unit,
     onDeleteProfile: (ContainerProfile) -> Unit,
-    onSwitchConfirmed: () -> Unit = {},
     onResetProfile: (ContainerProfile) -> Unit = {},
     /** 非 null 说明正在重置，界面弹不可取消的进度框直到删完。 */
     resetState: ContainerResetUiState? = null,
@@ -148,9 +154,10 @@ internal fun ContainerSection(
     var editingProfile by remember { mutableStateOf<ContainerProfile?>(null) }
     var deletingProfile by remember { mutableStateOf<ContainerProfile?>(null) }
     var pendingSwitch by remember { mutableStateOf<ContainerProfile?>(null) }
+    var pendingPluginSwitch by remember { mutableStateOf<ExecutionBackend?>(null) }
     var pendingReset by remember { mutableStateOf<ContainerProfile?>(null) }
 
-    if (profiles.isEmpty()) {
+    if (profiles.isEmpty() && pluginBackends.isEmpty()) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -188,54 +195,138 @@ internal fun ContainerSection(
             contentPadding = PaddingValues(top = Spacing.sm),
             verticalArrangement = Arrangement.spacedBy(Spacing.sm)
         ) {
-            itemsIndexed(
-                items = profiles,
-                key = { _, profile -> profile.id }
-            ) { _, profile ->
-                ReorderableItem(
-                    state = reorderableState,
-                    key = profile.id
-                ) { isDragging ->
-                    val dragScale by animateFloatAsState(
-                        targetValue = if (isDragging) 0.95f else 1f,
-                        animationSpec = tween(durationMillis = if (isDragging) 120 else 220),
-                        label = "containerDragScale"
-                    )
-                    val dragElevation by animateDpAsState(
-                        targetValue = if (isDragging) 8.dp else 0.dp,
-                        animationSpec = tween(durationMillis = if (isDragging) 120 else 220),
-                        label = "containerDragElevation"
-                    )
-                    Surface(
-                        shape = RoundedCornerShape(Radius.lg),
-                        color = MaterialTheme.semanticColors.cardSurface,
-                        shadowElevation = dragElevation,
+            if (profiles.isEmpty()) {
+                item(key = "container-empty") {
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .zIndex(if (isDragging) 1f else 0f)
-                            .graphicsLayer {
-                                scaleX = dragScale
-                                scaleY = dragScale
-                            }
+                            .padding(vertical = Spacing.lg),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        ContainerRow(
-                            profile = profile,
-                            active = profile.id == activeProfileId,
-                            defaultContainerId = defaultContainerId,
-                            osId = osMap[profile.id],
-                            subtitle = profileSubtitle(context, profile, remoteConnections),
-                            onSelect = { if (profile.id != activeProfileId) pendingSwitch = profile },
-                            onEdit = { editingProfile = profile },
-                            onDelete = { deletingProfile = profile },
-                            dragModifier = Modifier.longPressDraggableHandle(
-                                onDragStarted = {
-                                    hapticFeedback.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
-                                },
-                                onDragStopped = {
-                                    hapticFeedback.performHapticFeedback(HapticFeedbackType.GestureEnd)
-                                }
-                            )
+                        Text(
+                            text = stringResource(R.string.container_empty),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface
                         )
+                        Text(
+                            text = stringResource(R.string.container_empty_desc),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = Spacing.xs, bottom = Spacing.md)
+                        )
+                        Button(onClick = onRestoreBuiltin) {
+                            Text(stringResource(R.string.container_restore_builtin))
+                        }
+                    }
+                }
+            } else {
+                itemsIndexed(
+                    items = profiles,
+                    key = { _, profile -> profile.id }
+                ) { _, profile ->
+                    ReorderableItem(
+                        state = reorderableState,
+                        key = profile.id
+                    ) { isDragging ->
+                        val dragScale by animateFloatAsState(
+                            targetValue = if (isDragging) 0.95f else 1f,
+                            animationSpec = tween(durationMillis = if (isDragging) 120 else 220),
+                            label = "containerDragScale"
+                        )
+                        val dragElevation by animateDpAsState(
+                            targetValue = if (isDragging) 8.dp else 0.dp,
+                            animationSpec = tween(durationMillis = if (isDragging) 120 else 220),
+                            label = "containerDragElevation"
+                        )
+                        val expectedBackendId = when (profile.mode) {
+                            ExecutionMode.LOCAL_PROOT -> ExecutionBackendRegistry.BUILTIN_LOCAL_PROOT_ID
+                            ExecutionMode.REMOTE_SSH -> ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID
+                        }
+                        val isProfileActive = profile.id == activeProfileId && activeBackendId == expectedBackendId
+                        Surface(
+                            shape = RoundedCornerShape(Radius.lg),
+                            color = MaterialTheme.semanticColors.cardSurface,
+                            shadowElevation = dragElevation,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .zIndex(if (isDragging) 1f else 0f)
+                                .graphicsLayer {
+                                    scaleX = dragScale
+                                    scaleY = dragScale
+                                }
+                        ) {
+                            ContainerRow(
+                                profile = profile,
+                                active = isProfileActive,
+                                defaultContainerId = defaultContainerId,
+                                osId = osMap[profile.id],
+                                subtitle = profileSubtitle(context, profile, remoteConnections),
+                                onSelect = { if (!isProfileActive) pendingSwitch = profile },
+                                onEdit = { editingProfile = profile },
+                                onDelete = { deletingProfile = profile },
+                                dragModifier = Modifier.longPressDraggableHandle(
+                                    onDragStarted = {
+                                        hapticFeedback.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
+                                    },
+                                    onDragStopped = {
+                                        hapticFeedback.performHapticFeedback(HapticFeedbackType.GestureEnd)
+                                    }
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (pluginBackends.isNotEmpty()) {
+                item(key = "plugin-execution-backends") {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        SettingsGroupHeader(stringResource(R.string.container_plugin_backends))
+                        SettingsGroup {
+                            pluginBackends.forEachIndexed { index, backend ->
+                                val isActive = backend.id == activeBackendId
+                                val envLabel = stringResource(
+                                    if (backend.capabilities.isRemoteEnvironment) {
+                                        R.string.container_plugin_backend_remote
+                                    } else {
+                                        R.string.container_plugin_backend_local
+                                    }
+                                )
+                                val pluginId = backend.id.substringBefore(':')
+                                SettingsRow(
+                                    icon = if (backend.capabilities.isRemoteEnvironment) {
+                                        FeatherIcons.Server
+                                    } else {
+                                        FeatherIcons.Cpu
+                                    },
+                                    title = backend.displayName,
+                                    subtitle = stringResource(
+                                        R.string.container_plugin_backend_subtitle,
+                                        envLabel,
+                                        pluginId
+                                    ),
+                                    onClick = if (isActive) null else {
+                                        { pendingPluginSwitch = backend }
+                                    },
+                                    trailing = if (isActive) {
+                                        {
+                                            Icon(
+                                                imageVector = FeatherIcons.Check,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    modifier = Modifier.semantics { selected = isActive }
+                                )
+                                if (index < pluginBackends.lastIndex) {
+                                    SettingsDivider()
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -311,12 +402,26 @@ internal fun ContainerSection(
             text = { Text(stringResource(R.string.container_switch_confirm, target.name)) },
             confirmButton = {
                 TextButton(onClick = {
-                    onSwitchConfirmed()
                     onSelect(target.id)
                     pendingSwitch = null
                 }) { Text(stringResource(R.string.common_switch)) }
             },
             dismissButton = { TextButton(onClick = { pendingSwitch = null }) { Text(stringResource(R.string.common_cancel)) } }
+        )
+    }
+
+    pendingPluginSwitch?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingPluginSwitch = null },
+            title = { Text(stringResource(R.string.container_switch_backend_title)) },
+            text = { Text(stringResource(R.string.container_switch_confirm, target.displayName)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    onSelectPluginBackend(target.id)
+                    pendingPluginSwitch = null
+                }) { Text(stringResource(R.string.common_switch)) }
+            },
+            dismissButton = { TextButton(onClick = { pendingPluginSwitch = null }) { Text(stringResource(R.string.common_cancel)) } }
         )
     }
 
@@ -518,7 +623,8 @@ private fun profileSubtitle(context: Context, profile: ContainerProfile, connect
         return connName ?: context.getString(R.string.container_channel_deleted)
     }
     val shellDesc = profile.shellPath?.ifBlank { null } ?: "/bin/sh"
-    return context.getString(R.string.container_shell_desc, shellDesc)
+    val base = context.getString(R.string.container_shell_desc, shellDesc)
+    return if (profile.runtime == ContainerRuntime.TAWCROOT) "$base · tawcroot" else base
 }
 
 /**
@@ -555,6 +661,13 @@ private fun ProfileEditSheet(
     var name by remember { mutableStateOf(initial?.name ?: "") }
     // 是否设为默认容器（仅本地镜像生效；默认容器是远程模式下本地 MCP 等服务的运行容器）
     var setAsDefault by remember { mutableStateOf(initial?.id == defaultContainerId) }
+    var useTawcroot by remember {
+        mutableStateOf(initial?.runtime == ContainerRuntime.TAWCROOT)
+    }
+    val tawcrootSupported = remember {
+        android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q &&
+            android.os.Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()
+    }
     // 本地镜像字段
     var shellPath by remember { mutableStateOf(initial?.shellPath ?: "/bin/sh") }
     val bindingsList = remember {
@@ -737,6 +850,38 @@ private fun ProfileEditSheet(
                             }
                         }
 
+                        // 实验性运行时开关：仅 Android 10+ 64 位设备可开启；若已有配置开启过也展示以便关闭回退 PRoot
+                        if (tawcrootSupported || useTawcroot) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(
+                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                        RoundedCornerShape(12.dp)
+                                    )
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = stringResource(R.string.container_experimental_tawcroot),
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.container_experimental_tawcroot_desc),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(top = 2.dp)
+                                    )
+                                }
+                                AppSwitch(
+                                    checked = useTawcroot,
+                                    onCheckedChange = { useTawcroot = it }
+                                )
+                            }
+                        }
+
                         // 设为默认容器：远程工作区模式下本地 MCP 等服务的运行容器
                         Row(
                             modifier = Modifier
@@ -855,7 +1000,8 @@ private fun ProfileEditSheet(
                                 .toMap(),
                             pickedUri = finalUri,
                             selectedConnId = selectedConnId,
-                            remotePath = remotePath
+                            remotePath = remotePath,
+                            runtime = if (useTawcroot) ContainerRuntime.TAWCROOT else ContainerRuntime.PROOT
                         )
                         if (profile != null) {
                             onConfirm(profile, setAsDefault && profile.mode == ExecutionMode.LOCAL_PROOT)
@@ -1172,7 +1318,8 @@ private fun buildProfile(
     env: Map<String, String>,
     pickedUri: String?,
     selectedConnId: String,
-    remotePath: String
+    remotePath: String,
+    runtime: ContainerRuntime = ContainerRuntime.PROOT
 ): ContainerProfile? {
     return when (mode) {
         ExecutionMode.LOCAL_PROOT -> {
@@ -1189,7 +1336,8 @@ private fun buildProfile(
                     ContainerProfile.DEFAULT_PROOT_ARGS else args,
                 env = env,
                 isBuiltin = rootfsSource is RootfsSource.Asset,
-                mode = ExecutionMode.LOCAL_PROOT
+                mode = ExecutionMode.LOCAL_PROOT,
+                runtime = runtime
             )
         }
 

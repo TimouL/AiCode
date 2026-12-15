@@ -19,20 +19,26 @@ if (keystorePropertiesFile.exists()) {
     keystoreProperties.load(FileInputStream(keystorePropertiesFile))
 }
 
-// gitVersionName 从 git tag 动态解析，彻底解决“发版时手改 build.gradle.kts 与 tag 双向不同步”问题。
-// 规则：
+// gitVersionName 从 git tag 动态解析，发版时无需手改版本号。
+// GitHub Actions 的 tag 构建直接取 GITHUB_REF（refs/tags/v1.14.0 -> 1.14.0）：同一提交可挂多个
+// tag（如 v1.14.0 与 v1.14.0-rc8），git describe 不保证选中触发构建的那个 tag。
+// 本地/分支构建仍用 git describe：
 //   1. 若当前 commit 刚好有 tag（如 v1.7.0 或 v1.7.0-rc1），直接提取为 "1.7.0" 或 "1.7.0-rc1"；
 //   2. 若当前 commit 比上个 tag 多了 N 个提交（如 v1.7.0-2-g04bc2fa），提取为 "1.7.0-dev.2+g04bc2fa"；
 //   3. 若无 git 环境或报错，fallback 到默认版本号 "1.7.0-dev"。
 // providers.exec 而非 Runtime.exec：配置缓存要求配置阶段的外部进程调用登记为 provider 输入，
 // 直接 fork 会让缓存条目被丢弃（external process started）。
+val gitHubTagVersion = providers.environmentVariable("GITHUB_REF").getOrElse("")
+    .takeIf { it.startsWith("refs/tags/v") }
+    ?.removePrefix("refs/tags/v")
+    ?.takeIf { it.isNotEmpty() }
 val gitDescribeOutput = providers.exec {
     workingDir = rootProject.projectDir
     commandLine("git", "describe", "--tags", "--always", "--dirty")
     isIgnoreExitValue = true
 }.standardOutput.asText
 
-fun gitVersionName(): String = try {
+fun gitVersionName(): String = gitHubTagVersion ?: try {
     val raw = gitDescribeOutput.get().trim()
     if (raw.startsWith("v")) {
         val version = raw.substring(1) // 去掉开头的 'v'
@@ -88,7 +94,10 @@ val syncAiDocs = tasks.register<Sync>("syncAiDocs") {
 android {
     namespace = "com.aicode"
     compileSdk = 36
-    buildToolsVersion = "35.0.0"
+    // 不能降到 35.0.0：该版本的 aidl.exe 会把命令行原文写进生成 .java 的首部注释，Windows 路径里的
+    // `\universalDebug` 被 javac 当成 Unicode 转义，报“非法的 Unicode 转义”（仅 universal flavor 会踩到）。
+    // 官方在 35.0.1 修复（issuetracker.google.com/issues/354735915），保持与 AGP 8.9 默认值同一版本线。
+    buildToolsVersion = "35.0.1"
 
     signingConfigs {
         create("release") {
@@ -150,7 +159,7 @@ android {
     // 这样单架构包天然只含一套镜像（AGP 资源并集合并：未被引用的目录不参与），
     // universal 含两套；镜像二进制在仓库里也只各一份，无重复。
     // 放弃 ignoreAssetsPattern=dir:x86：实测对 container/x86 整树无效（rc1 已证实）。
-    // proot 全套（proot 本体 + 两个 loader + libtalloc/libandroid-shmem）走 jniLibs 而非 assets：
+    // proot 全套（proot 本体 + 两个 loader）走 jniLibs 而非 assets：
     // 安装器只把 APK 内 lib/<abi>/lib*.so 解压到 nativeLibraryDir，而那是 App 目录里唯一
     // 允许 execve 的位置（SELinux 标签 apk_data_file）。rootfs 仍在 assets→filesDir——
     // 客户机二进制不由内核 execve，而是 proot 的 loader 用 mmap(PROT_EXEC) 映射进内存，
@@ -217,8 +226,6 @@ android {
         aidl = true
     }
 
-
-
     packaging {
         jniLibs {
             // 必须 true：默认（false）下 .so 不解压、直接从 APK 映射，nativeLibraryDir 会是空目录，
@@ -230,8 +237,7 @@ android {
                 "**/libproot.so",
                 "**/libproot-loader.so",
                 "**/libproot-loader32.so",
-                "**/libtalloc.so",
-                "**/libandroid-shmem.so"
+                "**/libtawcroot.so"
             )
         }
         resources {
@@ -288,7 +294,7 @@ gradle.projectsEvaluated {
 
 dependencies {
     // Compose BOM
-    val composeBom = platform("androidx.compose:compose-bom:2026.01.00")
+    val composeBom = platform("androidx.compose:compose-bom:2026.01.01")
     implementation(composeBom)
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.ui:ui")
@@ -401,11 +407,16 @@ dependencies {
     // Core Android（1.17.0 起提供 NotificationCompat 的实时通知推广接口 setRequestPromotedOngoing）
     implementation("androidx.core:core:1.17.0")
 
+    // 插件运行时在容器内以子进程执行，不再依赖设备 WebView 的 JS 沙箱。
+
     // Testing
     testImplementation("junit:junit:4.13.2")
     // 迁移测试：MigrationTestHelper + Robolectric（在 JVM 上跑 Room 迁移，需真实 resources）
     testImplementation("androidx.room:room-testing:2.7.1")
-    testImplementation("org.robolectric:robolectric:4.15.1")
+    testImplementation("org.robolectric:robolectric:4.18.1")
+    // Robolectric 4.15.1 传递的 Conscrypt 2.5.2 不带 linux-aarch64 原生库；
+    // 2.6.0 起提供该架构，仅覆盖测试 classpath。
+    testImplementation("org.conscrypt:conscrypt-openjdk-uber:2.6.2")
     testImplementation("androidx.test:core-ktx:1.6.1")
     testImplementation("androidx.test.ext:junit:1.1.5")
     // 协程测试：runTest 虚拟时间（替代 runBlocking）+ Dispatchers.setMain（ViewModel 测试基建）

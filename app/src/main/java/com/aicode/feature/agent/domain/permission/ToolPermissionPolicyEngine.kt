@@ -2,6 +2,7 @@ package com.aicode.feature.agent.domain.permission
 
 import android.content.Context
 import com.aicode.R
+import com.aicode.feature.agent.domain.container.BackendExecutionContext
 import dagger.hilt.android.qualifiers.ApplicationContext
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.ToolCapability
@@ -103,10 +104,11 @@ class ToolPermissionPolicyEngine @Inject constructor(
         const val REASON_UNANALYZABLE_DESTRUCTIVE =
             "安全防护：命令含命令替换、子 shell 或绝对路径重定向等无法静态判定的构造，且疑似破坏性操作，无法确认安全"
 
-        /** 疑似破坏性程序（仅在命令不可静态判定时用于保守拦截）。 */
+        /** 疑似破坏性程序只在 shell 命令位置匹配，避免把参数/搜索词里的名字当成待执行程序。 */
         val DESTRUCTIVE_PROGRAM = Regex(
-            "(^|[\\s;&|()`<>])(rm|dd|shred|truncate|mkfs(?:\\.[a-z0-9]+)?|wipefs|fdisk|sfdisk|parted|mkswap|blkdiscard)([\\s;&|()`<>]|$)"
+            "(?:^|[;&|()\\n]|`|\\$\\()\\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\\S*)\\s+)*(?:(?:sudo|command|exec|env|busybox)\\s+)*(?:rm|dd|shred|truncate|mkfs(?:\\.[a-z0-9]+)?|wipefs|fdisk|sfdisk|parted|mkswap|blkdiscard)(?=$|[\\s;&|()`<>])"
         )
+        val FIND_DELETE_COMMAND = Regex("(?:^|[;&|()\\n]|`|\\$\\()\\s*(?:find)\\b[^;&|()]*\\s(?<!['\"\\\\])-delete(?=$|[\\s;&|()])")
     }
 
     enum class Verdict { ALLOW, DENY, ASK }
@@ -125,7 +127,19 @@ class ToolPermissionPolicyEngine @Inject constructor(
         val askTitle: String? = null
     )
 
-    suspend fun evaluate(tool: AgentTool?, toolName: String, args: Map<String, JsonElement>, mode: com.aicode.feature.agent.domain.model.AgentMode): EvalResult {
+    fun captureProject(workspacePath: String): PermissionRulesRepository.ProjectContext =
+        rulesRepo.captureProject(workspacePath)
+
+    suspend fun evaluate(tool: AgentTool?, toolName: String, args: Map<String, JsonElement>, mode: com.aicode.feature.agent.domain.model.AgentMode): EvalResult =
+        evaluate(tool, toolName, args, mode, null)
+
+    suspend fun evaluate(
+        tool: AgentTool?,
+        toolName: String,
+        args: Map<String, JsonElement>,
+        mode: com.aicode.feature.agent.domain.model.AgentMode,
+        project: PermissionRulesRepository.ProjectContext?
+    ): EvalResult {
         val capabilities = tool?.effectiveCapabilities(args).orEmpty()
         if (mode == com.aicode.feature.agent.domain.model.AgentMode.PLAN && isDangerousTool(toolName, args, capabilities)) {
             return EvalResult(Verdict.DENY, emptyList(), denyReason = appContext.getString(R.string.tool_plan_mode_denied))
@@ -142,7 +156,7 @@ class ToolPermissionPolicyEngine @Inject constructor(
                     checkCatastrophicRm(analysis.segments)?.let { return elevationOrDeny(it, args) }
                     // 命令替换/子 shell/绝对路径重定向等无法静态判定的构造，删除目标不可知；
                     // 若同时疑似破坏性，宁可拦下（可提权），避免绕过安全防护。
-                    if (!analysis.analyzable && looksDestructive(command)) {
+                    if (!analysis.analyzable && looksDestructive(command, analysis)) {
                         return elevationOrDeny(unanalyzableReason(analysis), args)
                     }
                 }
@@ -162,7 +176,7 @@ class ToolPermissionPolicyEngine @Inject constructor(
             val action = (args["action"] as? JsonPrimitive)?.content?.trim()?.lowercase() ?: "create"
             // 只读与发消息动作（read/list/send）：不放行 DENY 规则，其余直接自动放行（不弹窗）。
             if (action in TASK_AUTO_ACTIONS) {
-                val rules = rulesRepo.loadEffectiveForCurrentProject().filter { it.toolName == toolName }
+                val rules = loadRules(project).filter { it.toolName == toolName }
                 if (rules.any { it.pattern == PermissionRule.WHOLE_TOOL && it.decision == PermissionDecision.DENY }) {
                     return EvalResult(Verdict.DENY, emptyList(), denyReason = appContext.getString(R.string.tool_permission_rule_denied))
                 }
@@ -171,7 +185,7 @@ class ToolPermissionPolicyEngine @Inject constructor(
             if (action == TASK_DELETE_ACTION) {
                 // 删除子会话及其全部消息不可逆：尊重显式 DENY，其余一律单次确认，不提供
                 // 「始终允许」——create/stop 落下的 ALWAYS 记忆不得连带放行删除。
-                val rules = rulesRepo.loadEffectiveForCurrentProject().filter { it.toolName == toolName }
+                val rules = loadRules(project).filter { it.toolName == toolName }
                 if (rules.any { it.pattern == PermissionRule.WHOLE_TOOL && it.decision == PermissionDecision.DENY }) {
                     return EvalResult(Verdict.DENY, emptyList(), denyReason = appContext.getString(R.string.tool_permission_rule_denied))
                 }
@@ -183,13 +197,17 @@ class ToolPermissionPolicyEngine @Inject constructor(
             }
         }
 
-        val rules = rulesRepo.loadEffectiveForCurrentProject().filter { it.toolName == toolName }
+        val rules = loadRules(project).filter { it.toolName == toolName }
         return if (isShellTool(toolName, args)) {
             evaluateShell(rules, args, forceAsk = toolName == SHIZUKU_TOOL)
         } else {
             evaluateGeneric(rules, capabilities)
         }
     }
+
+    private suspend fun loadRules(project: PermissionRulesRepository.ProjectContext?): List<PermissionRule> =
+        if (project == null) rulesRepo.loadEffectiveForCurrentProject()
+        else rulesRepo.loadEffectiveForProject(project)
 
     private fun isDangerousTool(toolName: String, args: Map<String, JsonElement>, capabilities: Set<ToolCapability>): Boolean {
         val dangerousCapabilities = setOf(
@@ -238,11 +256,14 @@ class ToolPermissionPolicyEngine @Inject constructor(
         (args[ELEVATE_ARG] as? JsonPrimitive)?.content?.trim()?.lowercase() == "true"
 
     /**
-     * 该命令是否疑似破坏性（仅在命令不可静态判定时使用）：含输出重定向、`-delete`
-     * 或常见破坏性程序名。宁可多问，不误放。
+     * 该命令是否疑似破坏性（仅在命令不可静态判定时使用）：含实际文件输出重定向（排除 `/dev/null`、
+     * `/dev/stdout`、`/dev/stderr`、fd 复制如 `2>&1`）、`find -delete` 或命令位置上的
+     * 常见破坏性程序名。参数和搜索词不作为命令执行。
      */
-    private fun looksDestructive(command: String): Boolean =
-        command.contains('>') || command.contains("-delete") || DESTRUCTIVE_PROGRAM.containsMatchIn(command)
+    private fun looksDestructive(command: String, analysis: ShellCommandParser.Analysis): Boolean =
+        analysis.hasUnsafeOutputRedirect ||
+            FIND_DELETE_COMMAND.containsMatchIn(command) ||
+            DESTRUCTIVE_PROGRAM.containsMatchIn(command)
 
     /**
      * 不可静态判定时的拦截原因：附带具体触发构造。
@@ -280,6 +301,12 @@ class ToolPermissionPolicyEngine @Inject constructor(
         }
     }
 
+    suspend fun remember(toolName: String, patterns: List<String>, project: PermissionRulesRepository.ProjectContext) {
+        patterns.distinct().forEach { pattern ->
+            rulesRepo.addToProject(project, PermissionRule(toolName, pattern, PermissionDecision.ALLOW))
+        }
+    }
+
     private fun evaluateGeneric(rules: List<PermissionRule>, capabilities: Set<ToolCapability>): EvalResult {
         val whole = rules.filter { it.pattern == PermissionRule.WHOLE_TOOL }
         if (whole.any { it.decision == PermissionDecision.DENY }) return EvalResult(Verdict.DENY, emptyList(), denyReason = appContext.getString(R.string.tool_permission_rule_denied))
@@ -305,18 +332,28 @@ class ToolPermissionPolicyEngine @Inject constructor(
         return null
     }
 
+    /** 绑定运行的真实工作区根（SSH 远端路径或本地宿主路径）；用于补齐符号链接别名之外的保护。 */
+    private fun boundWorkspaceRoot(): String? =
+        BackendExecutionContext.binding()?.workspace?.path
+            ?.trim()
+            ?.trimEnd('/')
+            ?.takeIf { it.startsWith("/") && it != "/" }
+
     /** 单个删除目标的裁决：命中受保护范围返回对应原因，否则 null。 */
     private fun catastrophicReasonFor(rawPath: String): String? {
         val raw = rawPath.trim()
         if (raw.isEmpty()) return null
         val path = normalizePath(raw)
+        val boundRoot = boundWorkspaceRoot()
         return when {
             path == "/" || path == "/*" -> REASON_RM_ROOT
             path in RELATIVE_WILDCARD_TARGETS -> REASON_RM_RELATIVE
             ROOT_LEVEL_GLOB.matches(path) -> REASON_RM_SYSTEM_DIR
             path == HOME_DIR || path == "$HOME_DIR/*" -> REASON_RM_HOME
             path in WORKSPACE_ROOT_TARGETS -> REASON_RM_WORKSPACE
-            // 工作区子目录（构建产物等）属正常操作，置于系统目录判定之前放行
+            boundRoot != null && (path == boundRoot || path == "$boundRoot/*") -> REASON_RM_WORKSPACE
+            // 工作区别名子目录（构建产物等）属正常操作，置于系统目录判定之前放行；
+            // 绑定真实根不追加子树豁免，避免把根设到 /etc 等受保护目录下绕过原规则。
             path.startsWith("$HOME_DIR/workspace/") || path.startsWith("workspace/") -> null
             path == "/tmp" || path == "/tmp/*" -> REASON_RM_TMP
             PROTECTED_SYSTEM_DIRS.any { path == it || path.startsWith("$it/") } -> REASON_RM_SYSTEM_DIR

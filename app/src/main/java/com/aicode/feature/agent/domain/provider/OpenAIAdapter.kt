@@ -2,6 +2,8 @@ package com.aicode.feature.agent.domain.provider
 
 import com.aicode.core.util.AILogger
 import com.aicode.feature.agent.data.remote.openai.OpenAIApi
+import com.aicode.feature.settings.domain.model.DEFAULT_PROVIDER_MAX_CONCURRENT_REQUESTS
+import com.aicode.feature.settings.domain.model.ProviderKey
 import com.aicode.feature.settings.domain.model.ProviderType
 import com.aicode.feature.settings.domain.model.defaultProviderApiPath
 import java.io.IOException
@@ -23,9 +25,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.channels.ProducerScope
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.FlowCollector
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.delay
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -37,16 +44,24 @@ import com.aicode.feature.agent.data.remote.openai.OpenAIImagePart
 import com.aicode.feature.agent.data.remote.openai.StreamOptions
 
 class OpenAIAdapter @Inject constructor(
-    private val api: OpenAIApi
+    private val api: OpenAIApi,
+    private val okHttpClient: OkHttpClient,
+    private val webSocketClient: OkHttpClient
 ) : AIProvider {
+    constructor(api: OpenAIApi) : this(api, OkHttpClient.Builder().build(), OkHttpClient.Builder().build())
+    constructor(api: OpenAIApi, client: OkHttpClient) : this(api, client, client)
 
     override var apiKey = ""
+    override var keyEntry: ProviderKey? = null
     override var keySwitcher: (suspend (Throwable, String, Set<String>) -> KeySwitchOutcome?)? = null
     override var baseUrl = "https://api.openai.com/"
     override var useFullUrl = false
     override var useResponseApi = false
+    var useResponseWebSocket = false
     override var model = "gpt-4-turbo"
     override var providerId = ""
+    override var requestConcurrencyLimiter: ProviderRequestConcurrencyLimiter? = null
+    override var maxConcurrentRequests: Int = DEFAULT_PROVIDER_MAX_CONCURRENT_REQUESTS
     override var logSessionId: String? = null
     override var firstByteTimeoutMs: Long = FIRST_BYTE_TIMEOUT_MS
     override var streamIdleTimeoutMs: Long = 0L
@@ -75,6 +90,17 @@ class OpenAIAdapter @Inject constructor(
     // null 时请求体不带 temperature（Gson 跳过 null 字段），交由服务端默认。
     override var temperature: Float? = null
 
+    private var responsesSocket: ResponsesWebSocketConnection? = null
+    private var previousResponseId: String? = null
+    private var submittedMessages: List<AgentMessage> = emptyList()
+
+    override suspend fun close() {
+        responsesSocket?.close()
+        responsesSocket = null
+        previousResponseId = null
+        submittedMessages = emptyList()
+    }
+
     private fun extraHeaders(): Map<String, String> =
         resolveCustomHeaders(customHeaders, logSessionId, apiKey)
 
@@ -93,9 +119,20 @@ class OpenAIAdapter @Inject constructor(
         systemPrompt: String,
         messages: List<AgentMessage>,
         tools: List<AgentTool>,
-        reasoningEffort: String?
+        reasoningEffort: String?,
+        fastMode: Boolean
+    ): AIResponse = withRequestPermit {
+        completeRequest(systemPrompt, messages, tools, reasoningEffort, fastMode)
+    }
+
+    private suspend fun completeRequest(
+        systemPrompt: String,
+        messages: List<AgentMessage>,
+        tools: List<AgentTool>,
+        reasoningEffort: String?,
+        fastMode: Boolean
     ): AIResponse {
-        if (useResponseApi) return completeViaResponses(systemPrompt, messages, tools, reasoningEffort)
+        if (useResponseApi) return completeViaResponses(systemPrompt, messages, tools, reasoningEffort, fastMode)
 
         val openAIMessages = buildList {
             if (systemPrompt.isNotBlank()) {
@@ -114,7 +151,6 @@ class OpenAIAdapter @Inject constructor(
             )
         }
 
-        val url = resolveApiUrl()
         val reasoningPlan = chatReasoningPlan(reasoningEffort)
         val disableToggle = reasoningPlan.wire as? ReasoningWire.DisableToggle
         val request = ChatCompletionRequest(
@@ -127,17 +163,19 @@ class OpenAIAdapter @Inject constructor(
             tools = toolDefs,
             tool_choice = if (toolDefs != null) "auto" else null,
             stream = false,
-            prompt_cache_key = if (chatCacheKeyEnabled) logSessionId else null
+            prompt_cache_key = if (chatCacheKeyEnabled) logSessionId else null,
+            service_tier = "fast".takeIf { fastMode }
         )
-        val seq = AILogger.logRequest(logSessionId, "OpenAI", model, "POST", url, request)
+        val seq = AILogger.logRequest(logSessionId, "OpenAI", model, "POST", resolveApiUrl(), request)
 
-        val triedKeys = mutableSetOf(apiKey)
+        val triedKeys = mutableSetOf(currentKeyId())
         val response = try {
             retryStaircase(
                 maxRetries = maxNetworkRetries,
                 onKeyFailure = { e, _ -> switchKeyOnFailure(e, triedKeys) != null }
             ) {
-                api.createChatCompletion(url = url, authorization = "Bearer $apiKey", extraHeaders = extraHeaders(), request = request)
+                // 地址按当次取用的 Key 现算：切 Key 可能带出该 Key 自己的 Base URL 覆盖。
+                api.createChatCompletion(url = resolveApiUrl(), authorization = "Bearer $apiKey", extraHeaders = extraHeaders(), request = request)
             }
         } catch (e: CancellationException) {
             throw e
@@ -197,7 +235,8 @@ class OpenAIAdapter @Inject constructor(
         messages: List<AgentMessage>,
         tools: List<AgentTool>,
         reasoningEffort: String?,
-        stream: Boolean
+        stream: Boolean,
+        fastMode: Boolean = false
     ): Map<String, Any?> {
         val isDeepSeek = model.contains("deepseek", ignoreCase = true)
         val request = mutableMapOf<String, Any?>(
@@ -218,6 +257,7 @@ class OpenAIAdapter @Inject constructor(
             request["tool_choice"] = "auto"
         }
         if (stream) request["stream"] = true
+        if (fastMode) request["service_tier"] = "fast"
         // Responses 端点的思考字段：effort 走 reasoning.effort；厂商私有开关走 thinking / enable_thinking。
         when (val wire = responsesReasoningPlan(reasoningEffort).wire) {
             is ReasoningWire.Effort -> {
@@ -260,19 +300,19 @@ class OpenAIAdapter @Inject constructor(
         systemPrompt: String,
         messages: List<AgentMessage>,
         tools: List<AgentTool>,
-        reasoningEffort: String?
+        reasoningEffort: String?,
+        fastMode: Boolean
     ): AIResponse {
-        val url = resolveApiUrl()
-        val request = buildResponsesRequest(systemPrompt, messages, tools, reasoningEffort, stream = false)
-        val seq = AILogger.logRequest(logSessionId, "OpenAI", model, "POST", url, request)
+        val request = buildResponsesRequest(systemPrompt, messages, tools, reasoningEffort, stream = false, fastMode = fastMode)
+        val seq = AILogger.logRequest(logSessionId, "OpenAI", model, "POST", resolveApiUrl(), request)
 
-        val triedKeys = mutableSetOf(apiKey)
+        val triedKeys = mutableSetOf(currentKeyId())
         val response = try {
             retryStaircase(
                 maxRetries = maxNetworkRetries,
                 onKeyFailure = { e, _ -> switchKeyOnFailure(e, triedKeys) != null }
             ) {
-                api.createResponses(url = url, authorization = "Bearer $apiKey", extraHeaders = extraHeaders(), request = request)
+                api.createResponses(url = resolveApiUrl(), authorization = "Bearer $apiKey", extraHeaders = extraHeaders(), request = request)
             }
         } catch (e: CancellationException) {
             throw e
@@ -300,19 +340,45 @@ class OpenAIAdapter @Inject constructor(
             outputTokens = usage.outputTokens,
             cachedInputTokens = usage.cachedInputTokens,
             cacheCreationTokens = usage.cacheCreationTokens,
-            images = parsed.images
+            images = parsed.images,
+            responseId = response.get("id")?.takeIf { it.isJsonPrimitive }?.asString
         )
     }
 
+    // 必须用 channelFlow + send（而非 flow + emit）：首字节超时靠取消 attempt 作用域实现，
+    // 取消信号可能落在挂起的 emit 上；flow{} 里恢复后再次 emit（如 Retrying/KeySwitched）会触发
+    // kotlinx.coroutines 的 Flow 异常透明性违规（IllegalStateException），channel 的 send 不受该检查约束。
     override fun completeStream(
         systemPrompt: String,
         messages: List<AgentMessage>,
         tools: List<AgentTool>,
-        reasoningEffort: String?
+        reasoningEffort: String?,
+        fastMode: Boolean,
+        httpContext: AgentHttpRequestContext?
     ): Flow<AIStreamChunk> = flow {
+        withRequestPermit(
+            onQueued = { emit(AIStreamChunk.RequestQueued(it)) },
+            onAdmitted = { emit(AIStreamChunk.RequestStarted) }
+        ) {
+            emitAll(completeStreamRequest(systemPrompt, messages, tools, reasoningEffort, fastMode, httpContext))
+        }
+    }
+
+    private fun completeStreamRequest(
+        systemPrompt: String,
+        messages: List<AgentMessage>,
+        tools: List<AgentTool>,
+        reasoningEffort: String?,
+        fastMode: Boolean,
+        httpContext: AgentHttpRequestContext?
+    ): Flow<AIStreamChunk> = channelFlow {
         if (useResponseApi) {
-            streamViaResponses(systemPrompt, messages, tools, reasoningEffort)
-            return@flow
+            if (useResponseWebSocket) {
+                streamViaResponsesWebSocket(systemPrompt, messages, tools, reasoningEffort, fastMode)
+            } else {
+                streamViaResponses(systemPrompt, messages, tools, reasoningEffort, fastMode, httpContext)
+            }
+            return@channelFlow
         }
 
         val openAIMessages = buildList {
@@ -331,8 +397,6 @@ class OpenAIAdapter @Inject constructor(
             )
         }
 
-        val url = resolveApiUrl()
-
         val streamReasoningPlan = chatReasoningPlan(reasoningEffort)
         val streamDisableToggle = streamReasoningPlan.wire as? ReasoningWire.DisableToggle
         val request = ChatCompletionRequest(
@@ -346,21 +410,22 @@ class OpenAIAdapter @Inject constructor(
             tool_choice = if (toolDefs != null) "auto" else null,
             stream = true,
             stream_options = StreamOptions(include_usage = true),
-            prompt_cache_key = if (chatCacheKeyEnabled) logSessionId else null
+            prompt_cache_key = if (chatCacheKeyEnabled) logSessionId else null,
+            service_tier = "fast".takeIf { fastMode }
         )
-        val seq = AILogger.logRequest(logSessionId, "OpenAI", model, "POST", url, request)
+        val seq = AILogger.logRequest(logSessionId, "OpenAI", model, "POST", resolveApiUrl(), request)
         // 原始 SSE 分批落盘（见 AILogger.beginRawSse），本轮结束在 finally 收尾。
         val sseLog = AILogger.beginRawSse(logSessionId, "OpenAI", seq)
 
         // 流式请求整体可重试；重试前上层会收到 Retrying 事件并清空已展示文本。
         try {
-            val triedKeys = mutableSetOf(apiKey)
+            val triedKeys = mutableSetOf(currentKeyId())
             streamWithStaircaseRetry(
                 maxRetries = maxNetworkRetries,
                 onKeyFailure = { e, canRetry ->
                     val outcome = switchKeyOnFailure(e, triedKeys)
                     if (outcome != null && canRetry) {
-                        emit(AIStreamChunk.KeySwitched(outcome.newIndex, outcome.total))
+                        send(AIStreamChunk.KeySwitched(outcome.newIndex, outcome.total))
                         true
                     } else false
                 },
@@ -379,10 +444,11 @@ class OpenAIAdapter @Inject constructor(
             var streamCacheCreationTokens = 0
 
             val body = firstContent.awaitBody(api.streamChatCompletion(
-                url = url,
+                url = resolveApiUrl(),
                 authorization = "Bearer $apiKey",
                 extraHeaders = extraHeaders(),
-                request = request
+                request = request,
+                httpContext = httpContext
             ))
 
             body.use { rb ->
@@ -432,6 +498,12 @@ class OpenAIAdapter @Inject constructor(
                                 finishReason = it
                             }
 
+                            val remoteMessageId = delta.get("aicode_message_id")
+                                ?.takeIf {
+                                    com.aicode.feature.plugin.runtime.PluginProviderIds.isPluginId(providerId) &&
+                                        it.isJsonPrimitive && it.asJsonPrimitive.isString
+                                }?.asString
+                            if (remoteMessageId != null) send(AIStreamChunk.TextDelta("", remoteMessageId))
                             // 文字增量
                             delta.get("content")?.takeIf { !it.isJsonNull }?.asString?.let { c ->
                                 if (c.isNotEmpty()) {
@@ -439,7 +511,7 @@ class OpenAIAdapter @Inject constructor(
                                     textBuilder.append(c)
                                     firstContent.receivedContent()
                                     onContent()
-                                    emit(AIStreamChunk.TextDelta(c))
+                                    send(AIStreamChunk.TextDelta(c))
                                 }
                             }
                             // 思考过程增量：标准 OpenAI 走 reasoning_content，部分第三方兼容服务
@@ -456,7 +528,7 @@ class OpenAIAdapter @Inject constructor(
                                 budget.add(reasoningText)
                                 firstContent.receivedContent()
                                 onContent()
-                                emit(AIStreamChunk.ReasoningDelta(reasoningText))
+                                send(AIStreamChunk.ReasoningDelta(reasoningText))
                             }
                             // 工具调用增量：按 index 聚合 id/name/arguments 片段。
                             // 有些模型（如 DeepSeek）在后续增量 chunk 中只传 arguments 片段，
@@ -476,7 +548,7 @@ class OpenAIAdapter @Inject constructor(
                                     fn.get("name")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotEmpty() }?.let { name ->
                                         // 首次拿到工具名（后续增量只给 arguments 片段）：通知 UI
                                         // 「模型准备调什么」，免得长参数流式期间一直停在「正在思考」
-                                        if (acc.name.isEmpty()) emit(AIStreamChunk.ToolCallDeclared(name))
+                                        if (acc.name.isEmpty()) send(AIStreamChunk.ToolCallDeclared(name))
                                         acc.name = name
                                     }
                                     fn.get("arguments")?.takeIf { !it.isJsonNull }?.asString?.let { budget.add(it); acc.args.append(it) }
@@ -509,10 +581,10 @@ class OpenAIAdapter @Inject constructor(
             val toolCalls = toolAccs.values
                 .filter { it.id.isNotEmpty() || it.name.isNotEmpty() }
                 .map { acc -> ToolCall(id = acc.id, name = acc.name, arguments = parseToolArguments(acc.args.toString())) }
-            emit(AIStreamChunk.Final(AIResponse(content = textBuilder.toString(), toolCalls = toolCalls, stopReason = finishReason, inputTokens = streamInputTokens, outputTokens = streamOutputTokens, cachedInputTokens = streamCachedInputTokens, cacheCreationTokens = streamCacheCreationTokens, images = streamedImages)))
+            send(AIStreamChunk.Final(AIResponse(content = textBuilder.toString(), toolCalls = toolCalls, stopReason = finishReason, inputTokens = streamInputTokens, outputTokens = streamOutputTokens, cachedInputTokens = streamCachedInputTokens, cacheCreationTokens = streamCacheCreationTokens, images = streamedImages)))
                     }
             },
-            onRetry = { attempt, max, error -> emit(AIStreamChunk.Retrying(attempt, max, error)) }
+            onRetry = { attempt, max, error -> send(AIStreamChunk.Retrying(attempt, max, error)) }
             )
         } catch (e: CancellationException) {
             throw e
@@ -535,25 +607,26 @@ class OpenAIAdapter @Inject constructor(
      * incomplete / failed 判定。沿用旧的“没收到 [DONE] 就报断流”会把正常结束当成错误，
      * 故这里以 [ResponsesStreamAccumulator.terminated] 作为退出条件，读到流尾仍未终止才算被截断。
      */
-    private suspend fun FlowCollector<AIStreamChunk>.streamViaResponses(
+    private suspend fun ProducerScope<AIStreamChunk>.streamViaResponses(
         systemPrompt: String,
         messages: List<AgentMessage>,
         tools: List<AgentTool>,
-        reasoningEffort: String?
+        reasoningEffort: String?,
+        fastMode: Boolean,
+        httpContext: AgentHttpRequestContext?
     ) {
-        val url = resolveApiUrl()
-        val request = buildResponsesRequest(systemPrompt, messages, tools, reasoningEffort, stream = true)
-        val seq = AILogger.logRequest(logSessionId, "OpenAI", model, "POST", url, request)
+        val request = buildResponsesRequest(systemPrompt, messages, tools, reasoningEffort, stream = true, fastMode = fastMode)
+        val seq = AILogger.logRequest(logSessionId, "OpenAI", model, "POST", resolveApiUrl(), request)
         // 原始 SSE 分批落盘（见 AILogger.beginRawSse），本轮结束在 finally 收尾。
         val sseLog = AILogger.beginRawSse(logSessionId, "OpenAI", seq)
         try {
-            val triedKeys = mutableSetOf(apiKey)
+            val triedKeys = mutableSetOf(currentKeyId())
             streamWithStaircaseRetry(
                 maxRetries = maxNetworkRetries,
                 onKeyFailure = { e, canRetry ->
                     val outcome = switchKeyOnFailure(e, triedKeys)
                     if (outcome != null && canRetry) {
-                        emit(AIStreamChunk.KeySwitched(outcome.newIndex, outcome.total))
+                        send(AIStreamChunk.KeySwitched(outcome.newIndex, outcome.total))
                         true
                     } else false
                 },
@@ -562,10 +635,11 @@ class OpenAIAdapter @Inject constructor(
                     val acc = ResponsesStreamAccumulator()
 
                     val body = firstContent.awaitBody(api.streamResponses(
-                        url = url,
+                        url = resolveApiUrl(),
                         authorization = "Bearer $apiKey",
                         extraHeaders = extraHeaders(),
-                        request = request
+                        request = request,
+                        httpContext = httpContext
                     ))
 
                     body.use { rb ->
@@ -614,19 +688,19 @@ class OpenAIAdapter @Inject constructor(
                                     is ResponsesDelta.Text -> {
                                         firstContent.receivedContent()
                                         onContent()
-                                        emit(AIStreamChunk.TextDelta(delta.text))
+                                        send(AIStreamChunk.TextDelta(delta.text))
                                     }
                                     // 思考增量仅用于 UI 展示，不计入正文；收到即说明连接已活，取消首字节超时。
                                     is ResponsesDelta.Reasoning -> {
                                         firstContent.receivedContent()
                                         onContent()
-                                        emit(AIStreamChunk.ReasoningDelta(delta.text))
+                                        send(AIStreamChunk.ReasoningDelta(delta.text))
                                     }
                                     // 工具名先于参数到达：通知 UI 提前把状态换成具体场景
                                     is ResponsesDelta.ToolCallDeclared -> {
                                         firstContent.receivedContent()
                                         onContent()
-                                        emit(AIStreamChunk.ToolCallDeclared(delta.name))
+                                        send(AIStreamChunk.ToolCallDeclared(delta.name))
                                     }
                                     null -> {}
                                 }
@@ -637,10 +711,10 @@ class OpenAIAdapter @Inject constructor(
                         }
                     }
 
-                    emit(AIStreamChunk.Final(acc.toResponse()))
+                    send(AIStreamChunk.Final(acc.toResponse()))
                     }
                 },
-                onRetry = { attempt, max, error -> emit(AIStreamChunk.Retrying(attempt, max, error)) }
+                onRetry = { attempt, max, error -> send(AIStreamChunk.Retrying(attempt, max, error)) }
             )
         } catch (e: CancellationException) {
             throw e
@@ -653,6 +727,241 @@ class OpenAIAdapter @Inject constructor(
             throw enriched
         } finally {
             sseLog.finish()
+        }
+    }
+
+    private data class ResponsesRequestState(
+        val fullInput: List<Map<String, Any?>>,
+        val request: MutableMap<String, Any?>,
+        val sentMessages: List<AgentMessage>,
+        val previousResponseId: String?
+    )
+
+    private fun prepareResponsesSocketRequest(
+        systemPrompt: String,
+        messages: List<AgentMessage>,
+        tools: List<AgentTool>,
+        reasoningEffort: String?,
+        fastMode: Boolean
+    ): ResponsesRequestState {
+        val fullInput = buildResponsesInput(
+            systemPrompt = systemPrompt,
+            systemRole = systemRoleForModel(),
+            messages = messages,
+            includeReasoningItems = model.contains("deepseek", ignoreCase = true)
+        )
+        val continuation = prepareResponsesContinuationInput(
+            fullInput = fullInput,
+            messages = messages,
+            submittedMessages = submittedMessages,
+            previousResponseId = previousResponseId
+        )
+        val request = buildResponsesRequest(
+            "",
+            if (continuation.canContinue) emptyList() else messages,
+            tools,
+            reasoningEffort,
+            stream = false,
+            fastMode = fastMode
+        ).toMutableMap()
+        if (continuation.canContinue && systemPrompt.isNotBlank()) request["instructions"] = systemPrompt
+        request["type"] = "response.create"
+        request.remove("stream")
+        request["input"] = continuation.input
+        continuation.previousResponseId?.let { request["previous_response_id"] = it }
+        return ResponsesRequestState(fullInput, request, messages.toList(), continuation.previousResponseId)
+    }
+
+    private fun responsesWebSocketUrl(): String {
+        val httpUrl = resolveApiUrl()
+        val wsUrl = when {
+            httpUrl.startsWith("https://", ignoreCase = true) -> "wss://${httpUrl.substring(8)}"
+            httpUrl.startsWith("http://", ignoreCase = true) -> "ws://${httpUrl.substring(7)}"
+            else -> throw IllegalArgumentException("Responses WebSocket requires an http(s) API URL")
+        }
+        return wsUrl
+    }
+
+    private fun webSocketRequest(): Request {
+        val headers = linkedMapOf("Authorization" to "Bearer $apiKey")
+        extraHeaders().forEach { (name, value) ->
+            headers.keys.firstOrNull { it.equals(name, ignoreCase = true) }?.let(headers::remove)
+            headers[name] = value
+        }
+        val betaKey = headers.keys.firstOrNull { it.equals("OpenAI-Beta", ignoreCase = true) }
+        val betaValue = betaKey?.let(headers::remove).orEmpty()
+        headers["OpenAI-Beta"] = listOf(betaValue, "responses_websockets=2026-02-06")
+            .filter { it.isNotBlank() }
+            .joinToString(", ")
+        return Request.Builder().url(responsesWebSocketUrl()).apply {
+            headers.forEach { (name, value) -> header(name, value) }
+        }.build()
+    }
+
+    private suspend fun ProducerScope<AIStreamChunk>.openResponsesSocket(
+        triedKeys: MutableSet<String>
+    ): ResponsesWebSocketConnection {
+        var attempt = 0
+        while (true) {
+            val connection = ResponsesWebSocketConnection(
+                client = webSocketClient,
+                request = webSocketRequest(),
+                connectTimeoutMs = firstByteTimeoutMs
+            )
+            try {
+                connection.awaitOpen()
+                return connection
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                connection.cancel()
+                if (e is WebSocketHandshakeException) {
+                    val switched = switchKeyOnFailure(e, triedKeys)
+                    if (switched != null) {
+                        send(AIStreamChunk.KeySwitched(switched.newIndex, switched.total))
+                        continue
+                    }
+                    if (e.statusCode !in setOf(408, 429, 500, 502, 503, 504) || attempt >= maxNetworkRetries) throw e
+                } else if (attempt >= maxNetworkRetries || e !is IOException) {
+                    throw e
+                }
+                send(AIStreamChunk.Retrying(attempt + 1, maxNetworkRetries, e.toRetryErrorInfo()))
+                delay(retryDelayMillis(attempt, e))
+                attempt++
+            }
+        }
+    }
+
+    private suspend fun ProducerScope<AIStreamChunk>.streamViaResponsesWebSocket(
+        systemPrompt: String,
+        messages: List<AgentMessage>,
+        tools: List<AgentTool>,
+        reasoningEffort: String?,
+        fastMode: Boolean
+    ) {
+        val seq = AILogger.logRequest(logSessionId, "OpenAI", model, "WS", responsesWebSocketUrl(), messages)
+        val triedKeys = mutableSetOf(currentKeyId())
+        var contentReceived = false
+        val watchdog = launchStreamIdleWatchdog(streamIdleTimeoutMs) { responsesSocket?.cancel() }
+        try {
+            var socket = responsesSocket?.takeIf { it.isOpen }
+                ?: openResponsesSocket(triedKeys).also { responsesSocket = it }
+            var state = prepareResponsesSocketRequest(systemPrompt, messages, tools, reasoningEffort, fastMode)
+            socket.send(state.request)
+            var accumulator = ResponsesStreamAccumulator()
+            var requestStartedAt = System.nanoTime()
+            watchdog.touch()
+            while (!accumulator.terminated) {
+                coroutineContext.ensureActive()
+                val event = if (!contentReceived && firstByteTimeoutMs > 0) {
+                    val elapsed = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - requestStartedAt)
+                    val remaining = firstByteTimeoutMs - elapsed
+                    if (remaining <= 0) throw java.net.SocketTimeoutException("Responses WebSocket first-content timeout")
+                    socket.nextEvent(remaining)
+                } else {
+                    socket.nextEvent(0L)
+                }
+                watchdog.touch()
+                val delta = try {
+                    accumulator.accept(event)
+                } catch (e: StreamApiException) {
+                    if (e.code == "websocket_connection_limit_reached" && !contentReceived) {
+                        responsesSocket?.close()
+                        val replacement = openResponsesSocket(triedKeys).also { responsesSocket = it }
+                        previousResponseId = null
+                        submittedMessages = emptyList()
+                        state = state.copy(
+                            request = state.request.toMutableMap().apply {
+                                remove("previous_response_id")
+                                remove("instructions")
+                                put("input", buildResponsesInput(
+                                    systemPrompt = systemPrompt,
+                                    systemRole = systemRoleForModel(),
+                                    messages = messages,
+                                    includeReasoningItems = model.contains("deepseek", ignoreCase = true)
+                                ))
+                            },
+                            previousResponseId = null
+                        )
+                        accumulator = ResponsesStreamAccumulator()
+                        requestStartedAt = System.nanoTime()
+                        replacement.send(state.request)
+                        socket = replacement
+                        continue
+                    }
+                    val switched = if (!contentReceived) switchKeyOnFailure(e, triedKeys) else null
+                    if (switched != null) {
+                        send(AIStreamChunk.KeySwitched(switched.newIndex, switched.total))
+                        responsesSocket?.close()
+                        val replacement = openResponsesSocket(triedKeys).also { responsesSocket = it }
+                        previousResponseId = null
+                        submittedMessages = emptyList()
+                        state = state.copy(
+                            request = state.request.toMutableMap().apply {
+                                remove("previous_response_id")
+                                remove("instructions")
+                                put("input", state.fullInput)
+                            },
+                            previousResponseId = null
+                        )
+                        accumulator = ResponsesStreamAccumulator()
+                        requestStartedAt = System.nanoTime()
+                        replacement.send(state.request)
+                        socket = replacement
+                        continue
+                    }
+                    if (e.code == "previous_response_not_found" && state.previousResponseId != null && !contentReceived) {
+                        previousResponseId = null
+                        submittedMessages = emptyList()
+                        val fullRequest = state.request.toMutableMap().apply {
+                            remove("previous_response_id")
+                            remove("instructions")
+                            put("input", state.fullInput)
+                        }
+                        state = state.copy(
+                            fullInput = buildResponsesInput(
+                                systemPrompt = systemPrompt,
+                                systemRole = systemRoleForModel(),
+                                messages = messages,
+                                includeReasoningItems = model.contains("deepseek", ignoreCase = true)
+                            ),
+                            request = fullRequest,
+                            previousResponseId = null
+                        )
+                        fullRequest["input"] = state.fullInput
+                        accumulator = ResponsesStreamAccumulator()
+                        requestStartedAt = System.nanoTime()
+                        socket.send(fullRequest)
+                        continue
+                    }
+                    throw e
+                }
+                if (accumulator.receivedContent && !contentReceived) contentReceived = true
+                when (delta) {
+                    is ResponsesDelta.Text -> send(AIStreamChunk.TextDelta(delta.text))
+                    is ResponsesDelta.Reasoning -> send(AIStreamChunk.ReasoningDelta(delta.text))
+                    is ResponsesDelta.ToolCallDeclared -> send(AIStreamChunk.ToolCallDeclared(delta.name))
+                    null -> Unit
+                }
+            }
+            val response = accumulator.toResponse()
+            previousResponseId = response.responseId
+            submittedMessages = state.sentMessages
+            AILogger.logResponse(logSessionId, "OpenAI WebSocket", response, seq)
+            send(AIStreamChunk.Final(response))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            responsesSocket?.cancel()
+            responsesSocket = null
+            previousResponseId = null
+            submittedMessages = emptyList()
+            val enriched = e.enrichWithHttpErrorBody()
+            AILogger.logError(logSessionId, "OpenAI", enriched, seq)
+            ReasoningLearning.observe(providerId, model, enriched, effectiveReasoningCapability())
+            throw enriched
+        } finally {
+            watchdog.cancel()
         }
     }
 

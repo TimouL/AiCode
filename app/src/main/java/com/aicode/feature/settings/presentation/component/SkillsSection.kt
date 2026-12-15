@@ -37,8 +37,8 @@ import com.aicode.core.theme.Radius
 import com.aicode.core.theme.Spacing
 import com.aicode.core.theme.semanticColors
 import com.aicode.core.ui.BatchDeleteConfirmDialog
+import com.aicode.core.ui.FloatingSelectionBar
 import com.aicode.core.ui.ListSelectionState
-import com.aicode.core.ui.SelectionActionBar
 import com.aicode.core.ui.SelectionActionButton
 import com.aicode.core.ui.SelectionActionIconButton
 import com.aicode.core.ui.SwipeToDeleteRow
@@ -70,13 +70,20 @@ internal fun SkillsSection(
     onBatchDelete: (List<SkillUiEntry>) -> Unit,
     onBatchSetEnabled: (List<SkillUiEntry>, Boolean) -> Unit
 ) {
-    // 只在数据变化时分组，避免每次重组都产生两份新 List。
-    val (projectSkills, globalSkills) = remember(entries) {
-        entries.filter { it.scope == SkillScope.PROJECT } to entries.filter { it.scope == SkillScope.GLOBAL }
+    // 只在数据变化时分组，避免每次重组都产生新 List。
+    val (projectSkills, globalSkills, pluginSkills) = remember(entries) {
+        Triple(
+            entries.filter { it.scope == SkillScope.PROJECT },
+            entries.filter { it.scope == SkillScope.GLOBAL },
+            entries.filter { it.scope == SkillScope.PLUGIN }
+        )
     }
 
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
-    val allKeys = remember(entries) { entries.map { skillSelectionKey(it) } }
+    // 插件技能只读、不可通过技能页批量删除，剔除出全选键集
+    val allKeys = remember(entries) {
+        entries.filter { it.scope != SkillScope.PLUGIN }.map { skillSelectionKey(it) }
+    }
     val keyToEntry = remember(entries) { entries.associateBy { skillSelectionKey(it) } }
 
     // 列表刷新后剔除已消失的选中项；全空了就退出多选。
@@ -127,57 +134,33 @@ internal fun SkillsSection(
 
     var projectExpanded by rememberSaveable { mutableStateOf(true) }
     var globalExpanded by rememberSaveable { mutableStateOf(true) }
+    var pluginExpanded by rememberSaveable { mutableStateOf(true) }
     val allSelected = selection.selectedCount > 0 && selection.selectedCount == allKeys.size
     val selectedEntries: List<SkillUiEntry> = selection.selectedKeys.mapNotNull { keyToEntry[it] }
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        if (selection.isActive) {
-            val enabled = selection.selectedCount > 0
-            SelectionActionBar(
-                selectedCount = selection.selectedCount,
-                allSelected = allSelected,
-                onToggleSelectAll = {
-                    if (allSelected) selection.clear() else selection.replaceAll(allKeys)
-                },
-                onExit = { selection.exit() }
-            ) {
-                SelectionActionButton(
-                    text = stringResource(R.string.common_batch_enable),
-                    enabled = enabled,
-                    onClick = { onBatchSetEnabled(selectedEntries, true) }
-                )
-                SelectionActionButton(
-                    text = stringResource(R.string.common_batch_disable),
-                    enabled = enabled,
-                    onClick = { onBatchSetEnabled(selectedEntries, false) }
-                )
-                SelectionActionIconButton(
-                    icon = FeatherIcons.Trash2,
-                    contentDescription = stringResource(R.string.common_batch_delete),
-                    enabled = enabled,
-                    onClick = { showBatchDeleteConfirm = true },
-                    tint = MaterialTheme.colorScheme.error
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // 批量删除期间给一行文字提示：远程模式下逐条 SFTP 递归删可能持续数秒，没有反馈会以为没生效。
+            if (deletingInProgress) {
+                Text(
+                    text = stringResource(R.string.common_batch_deleting),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(start = Spacing.lg, bottom = Spacing.xs)
                 )
             }
-        }
 
-        // 批量删除期间给一行文字提示：远程模式下逐条 SFTP 递归删可能持续数秒，没有反馈会以为没生效。
-        if (deletingInProgress) {
-            Text(
-                text = stringResource(R.string.common_batch_deleting),
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.error,
-                modifier = Modifier.padding(start = Spacing.lg, bottom = Spacing.xs)
-            )
-        }
-
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f),
-            contentPadding = PaddingValues(start = Spacing.lg, end = Spacing.lg, bottom = Spacing.xl),
-            verticalArrangement = Arrangement.spacedBy(Spacing.sm)
-        ) {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentPadding = PaddingValues(
+                    start = Spacing.lg,
+                    end = Spacing.lg,
+                    bottom = if (selection.isActive) 88.dp else Spacing.xl
+                ),
+                verticalArrangement = Arrangement.spacedBy(Spacing.sm)
+            ) {
             item(key = "project-header", contentType = "header") {
                 CollapsibleGroupHeader(
                     text = if (projectName != null) {
@@ -199,8 +182,8 @@ internal fun SkillsSection(
                         items = projectSkills,
                         key = { _, entry -> "project:${entry.name}" },
                         contentType = { _, _ -> "skill-row" }
-                    ) { index, entry ->
-                        LazyGroupItem(index = index, lastIndex = projectSkills.lastIndex) {
+                    ) { _, entry ->
+                        LazyGroupItem {
                             SkillRow(
                                 entry = entry,
                                 onDelete = { onDelete(entry) },
@@ -231,8 +214,8 @@ internal fun SkillsSection(
                         items = globalSkills,
                         key = { _, entry -> "global:${entry.name}" },
                         contentType = { _, _ -> "skill-row" }
-                    ) { index, entry ->
-                        LazyGroupItem(index = index, lastIndex = globalSkills.lastIndex) {
+                    ) { _, entry ->
+                        LazyGroupItem {
                             SkillRow(
                                 entry = entry,
                                 onDelete = { onDelete(entry) },
@@ -245,6 +228,66 @@ internal fun SkillsSection(
                     }
                 }
             }
+
+            if (pluginSkills.isNotEmpty()) {
+                item(key = "plugin-header", contentType = "header") {
+                    CollapsibleGroupHeader(
+                        text = stringResource(R.string.skills_group_plugin),
+                        expanded = pluginExpanded,
+                        onToggle = { pluginExpanded = !pluginExpanded }
+                    )
+                }
+                if (pluginExpanded) {
+                    itemsIndexed(
+                        items = pluginSkills,
+                        key = { _, entry -> "plugin:${entry.name}" },
+                        contentType = { _, _ -> "skill-row" }
+                    ) { _, entry ->
+                        LazyGroupItem {
+                            SkillRow(
+                                entry = entry,
+                                onDelete = {},
+                                onClick = { onOpenDetail(entry) },
+                                selectionMode = selection.isActive,
+                                selected = false,
+                                onToggleSelect = {}
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        }
+
+        FloatingSelectionBar(
+            visible = selection.isActive,
+            selectedCount = selection.selectedCount,
+            allSelected = allSelected,
+            onToggleSelectAll = {
+                if (allSelected) selection.clear() else selection.replaceAll(allKeys)
+            },
+            onExit = { selection.exit() },
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
+            val enabled = selection.selectedCount > 0
+            SelectionActionButton(
+                text = stringResource(R.string.common_batch_enable),
+                enabled = enabled,
+                tint = MaterialTheme.colorScheme.primary,
+                onClick = { onBatchSetEnabled(selectedEntries, true) }
+            )
+            SelectionActionButton(
+                text = stringResource(R.string.common_batch_disable),
+                enabled = enabled,
+                onClick = { onBatchSetEnabled(selectedEntries, false) }
+            )
+            SelectionActionIconButton(
+                icon = FeatherIcons.Trash2,
+                contentDescription = stringResource(R.string.common_batch_delete),
+                enabled = enabled,
+                onClick = { showBatchDeleteConfirm = true },
+                tint = MaterialTheme.colorScheme.error
+            )
         }
     }
 
@@ -275,10 +318,13 @@ private fun SkillRow(
     selected: Boolean = false,
     onToggleSelect: () -> Unit = {}
 ) {
+    val isPlugin = entry.scope == SkillScope.PLUGIN
     // 行背景由 SwipeToDeleteRow 提供，这里不再重复画一层，省一次整行绘制。
     SwipeToDeleteRow(
         onDelete = onDelete,
         onClick = onClick,
+        deleteEnabled = !isPlugin,
+        selectable = !isPlugin,
         selectionMode = selectionMode,
         selected = selected,
         onToggleSelect = onToggleSelect
@@ -321,6 +367,13 @@ private fun SkillRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
+                    if (isPlugin) {
+                        McpPill(
+                            text = stringResource(R.string.plugins_scope_badge),
+                            textColor = MaterialTheme.colorScheme.primary,
+                            backgroundColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                        )
+                    }
                     McpPill(
                         text = stringResource(if (entry.disabled) R.string.common_disabled else R.string.common_enabled),
                         textColor = if (entry.disabled) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.tertiary,

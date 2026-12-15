@@ -2,14 +2,19 @@ package com.aicode.feature.agent.domain.command
 
 import android.content.Context
 import com.aicode.R
+import com.aicode.feature.agent.domain.container.BackendExecutionContext
+import com.aicode.feature.agent.domain.container.ExecutionBackend
 import com.aicode.feature.agent.domain.skill.Skill
 import com.aicode.feature.agent.domain.skill.SkillRepository
+import com.aicode.feature.workspace.domain.model.Workspace
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 
 /**
@@ -19,6 +24,21 @@ class SlashCommandRegistryTest {
 
     private val context = mockk<Context>()
     private val skillRepository = mockk<SkillRepository>()
+
+    @Volatile
+    private var skillsForTest: List<Skill> = emptyList()
+
+    /**
+     * 构造时 init 会在后台 refresh。所有 stub 必须在任何 registry 实例创建前完成，
+     * 否则后台协程调用 mock 会打断 prepare 里的 every 记录。
+     */
+    @Before
+    fun setUp() {
+        every { skillRepository.listSkills() } answers { skillsForTest }
+        every { context.getString(R.string.slash_command_usage_desc) } returns "用量"
+        every { context.getString(R.string.slash_command_compress_desc) } returns "压缩上下文"
+        every { context.getString(R.string.slash_command_init_desc) } returns "初始化项目"
+    }
 
     private fun action(cmdName: String, descRes: Int, takesArgs: Boolean = false) =
         object : ActionCommandHandler {
@@ -39,10 +59,7 @@ class SlashCommandRegistryTest {
         SlashCommandRegistry(handlers.toSet(), skillRepository, context)
 
     private fun prepare(registry: SlashCommandRegistry, skills: List<Skill>) {
-        every { context.getString(R.string.slash_command_usage_desc) } returns "用量"
-        every { context.getString(R.string.slash_command_compress_desc) } returns "压缩上下文"
-        every { context.getString(R.string.slash_command_init_desc) } returns "初始化项目"
-        every { skillRepository.listSkills() } returns skills
+        skillsForTest = skills
         runBlocking { registry.refresh() }
     }
 
@@ -113,6 +130,44 @@ class SlashCommandRegistryTest {
         val resolved = registry.resolve("/echo  hello world ")
         assertTrue(resolved is SlashCommandRegistry.ResolvedCommand.Action)
         assertEquals("hello world", resolved!!.args)
+    }
+
+    @Test
+    fun resolveInCurrentContext_rereadsSkillFromBoundWorkspace() = runBlocking {
+        val registry = registry()
+        prepare(registry, listOf(skill("demo", "foreground", instructions = "foreground body")))
+        val resolved = registry.resolve("/demo args") as SlashCommandRegistry.ResolvedCommand.SkillCommand
+        val backend = mockk<ExecutionBackend>(relaxed = true)
+        val workspace = Workspace(name = "a", path = "/srv/a", instanceId = backend.instanceId)
+        every { skillRepository.listSkills() } answers {
+            if (BackendExecutionContext.binding()?.workspace?.path == "/srv/a") {
+                listOf(skill("demo", "bound", instructions = "bound body"))
+            } else {
+                listOf(skill("demo", "foreground", instructions = "foreground body"))
+            }
+        }
+
+        val bound = withContext(BackendExecutionContext.bind(backend, workspace)) {
+            registry.resolveInCurrentContext(resolved)
+        } as SlashCommandRegistry.ResolvedCommand.SkillCommand
+
+        assertEquals("bound body", bound.skill.instructions)
+    }
+
+    @Test
+    fun resolveInCurrentContext_rejectsSkillMissingFromBoundWorkspace() = runBlocking {
+        val registry = registry()
+        prepare(registry, listOf(skill("demo", "foreground", instructions = "foreground body")))
+        val resolved = registry.resolve("/demo") as SlashCommandRegistry.ResolvedCommand.SkillCommand
+        val backend = mockk<ExecutionBackend>(relaxed = true)
+        val workspace = Workspace(name = "a", path = "/srv/a", instanceId = backend.instanceId)
+        every { skillRepository.listSkills() } returns emptyList()
+
+        val bound = withContext(BackendExecutionContext.bind(backend, workspace)) {
+            registry.resolveInCurrentContext(resolved)
+        }
+
+        assertNull(bound)
     }
 
     @Test

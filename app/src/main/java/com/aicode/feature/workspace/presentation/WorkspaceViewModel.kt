@@ -3,17 +3,18 @@ package com.aicode.feature.workspace.presentation
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.aicode.feature.settings.data.repository.ExecutionMode
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.model.Workspace
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
+import com.aicode.feature.workspace.domain.model.WorkspaceSidebarPreferences
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -28,10 +29,20 @@ class WorkspaceViewModel @Inject constructor(
     val workspaces: StateFlow<List<Workspace>> = repository.workspaces
     val current: StateFlow<Workspace?> = repository.current
 
-    /** 本地执行模式（非远程 SSH）：本地模式下才可添加外部本地目录工作区。 */
-    val isLocalMode: StateFlow<Boolean> = executionModeHolder.mode
-        .map { it != ExecutionMode.REMOTE_SSH }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, true)
+    /** 当前后端实例的侧栏展示名、折叠状态与手动顺序。 */
+    val sidebarPreferences: StateFlow<WorkspaceSidebarPreferences> = repository.sidebarPreferences
+
+    private val _isInitializing = MutableStateFlow(!repository.isInitializedForActiveBackend())
+    val isInitializing: StateFlow<Boolean> = _isInitializing.asStateFlow()
+
+    /** 本地执行模式（非远程环境）：非远程后端下才可添加外部本地目录工作区。 */
+    val isLocalMode: StateFlow<Boolean> = executionModeHolder.activeBackend
+        .map { !it.capabilities.isRemoteEnvironment }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.Eagerly,
+            !executionModeHolder.capabilities().isRemoteEnvironment
+        )
 
     /** 远程工作区初始化失败提示（根路径/默认工作区创建失败）。 */
     val initError: StateFlow<String?> = repository.initError
@@ -42,9 +53,9 @@ class WorkspaceViewModel @Inject constructor(
     /** 删除工作区失败提示（受保护/目录残留/远端失败等）。 */
     val deleteError: StateFlow<String?> = repository.deleteError
 
-    /** 正在删除中的工作区名（非 null 时禁用切换与其他删除操作，防止重复点击）。 */
-    private val _deletingWorkspaceName = MutableStateFlow<String?>(null)
-    val deletingWorkspaceName: StateFlow<String?> = _deletingWorkspaceName.asStateFlow()
+    /** 正在删除中的工作区引用（非 null 时禁用切换与其他删除操作，防止重复点击）。 */
+    private val _deletingWorkspaceRef = MutableStateFlow<WorkspaceRef?>(null)
+    val deletingWorkspaceRef: StateFlow<WorkspaceRef?> = _deletingWorkspaceRef.asStateFlow()
 
     val externalWarningDismissed: StateFlow<Boolean> = repository.externalWarningDismissed
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
@@ -69,18 +80,23 @@ class WorkspaceViewModel @Inject constructor(
     }
 
     init {
-        viewModelScope.launch { runCatching { repository.initialize() } }
-        // 模式切换后重新加载工作区列表（本地 File.listFiles ↔ 远程 SFTP ls）。
-        // drop(1) 跳过首帧（init 已调 initialize），仅响应后续切换。
         viewModelScope.launch {
-            executionModeHolder.mode.drop(1).distinctUntilChanged().collect {
-                runCatching { repository.initialize() }
+            executionModeHolder.activeBackend.collectLatest {
+                _isInitializing.value = !repository.isInitializedForActiveBackend()
+                try {
+                    repository.initialize()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                } finally {
+                    _isInitializing.value = false
+                }
             }
         }
     }
 
-    fun selectWorkspace(name: String) = viewModelScope.launch {
-        runCatching { repository.selectWorkspace(name) }
+    fun selectWorkspace(ref: WorkspaceRef) = viewModelScope.launch {
+        runCatching { repository.selectWorkspace(ref) }
     }
 
     fun createWorkspace(name: String, onResult: (Workspace?) -> Unit = {}) = viewModelScope.launch {
@@ -103,15 +119,31 @@ class WorkspaceViewModel @Inject constructor(
         onResult(ws)
     }
 
-    fun deleteWorkspace(name: String) {
-        if (_deletingWorkspaceName.value != null) return
+    fun deleteWorkspace(ref: WorkspaceRef) {
+        if (_deletingWorkspaceRef.value != null) return
         viewModelScope.launch {
-            _deletingWorkspaceName.value = name
+            _deletingWorkspaceRef.value = ref
             try {
-                repository.deleteWorkspace(name)
+                runCatching { repository.deleteWorkspace(ref) }
             } finally {
-                _deletingWorkspaceName.value = null
+                _deletingWorkspaceRef.value = null
             }
         }
     }
+
+    fun setWorkspacesCollapsed(refs: List<WorkspaceRef>, collapsed: Boolean) = viewModelScope.launch {
+        runCatching { repository.setWorkspacesCollapsed(refs, collapsed) }
+    }
+
+    /** 保存拖拽释放后的侧栏顺序；repository 按 refs 所属实例持久化。 */
+    fun setWorkspaceOrder(refs: List<WorkspaceRef>) = viewModelScope.launch {
+        runCatching { repository.setWorkspaceOrder(refs) }
+    }
+
+    /** 修改本机展示名；失败（空名/撞名/未知 ref）时回调 false。 */
+    fun renameWorkspace(ref: WorkspaceRef, name: String, onResult: (Boolean) -> Unit = {}) =
+        viewModelScope.launch {
+            val result = runCatching { repository.renameWorkspace(ref, name) }.getOrDefault(false)
+            onResult(result)
+        }
 }

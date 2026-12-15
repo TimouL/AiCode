@@ -2,6 +2,8 @@ package com.aicode.feature.editor.presentation.component
 
 import android.net.Uri
 import android.view.ContextThemeWrapper
+import android.view.ViewGroup
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -12,8 +14,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
@@ -22,6 +26,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import com.aicode.R
 import com.aicode.core.util.FileLogger
 import com.aicode.feature.editor.presentation.MarkdownPreviewViewModel
+import kotlin.coroutines.CoroutineContext
 
 /**
  * Markdown 预览页：用 WebView 渲染完整 Markdown（含内嵌 HTML），还原 GitHub 观感。
@@ -35,7 +40,9 @@ import com.aicode.feature.editor.presentation.MarkdownPreviewViewModel
 internal fun MarkdownPreviewWebView(
     text: String,
     path: String,
+    execution: CoroutineContext,
     onExitPreview: () -> Unit,
+    backHandlerEnabled: Boolean = true,
     modifier: Modifier = Modifier,
     viewModel: MarkdownPreviewViewModel = hiltViewModel()
 ) {
@@ -43,8 +50,10 @@ internal fun MarkdownPreviewWebView(
     val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val bgColor = if (dark) BG_DARK else BG_LIGHT
     val exitPreview by rememberUpdatedState(onExitPreview)
+    var webViewEpoch by remember { mutableIntStateOf(0) }
 
-    val webView = remember {
+    val webView = remember(webViewEpoch, execution) {
+        val assetLoader = viewModel.assetLoader(execution)
         val themedContext = ContextThemeWrapper(context, webViewThemeRes(dark))
         WebView(themedContext).apply {
             settings.javaScriptEnabled = true
@@ -62,7 +71,7 @@ internal fun MarkdownPreviewWebView(
                     view: WebView,
                     request: WebResourceRequest
                 ): WebResourceResponse? {
-                    val response = viewModel.assetLoader.shouldInterceptRequest(request.url)
+                    val response = assetLoader.shouldInterceptRequest(request.url)
                     FileLogger.v(TAG, "预览资源请求: ${request.url} -> ${if (response == null) "走网络" else "已拦截"}")
                     return response
                 }
@@ -79,30 +88,47 @@ internal fun MarkdownPreviewWebView(
                     // 其余（外链等）一律拦下
                     return true
                 }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?
+                ): Boolean {
+                    FileLogger.e(TAG, "Markdown 预览渲染进程退出: didCrash=${detail?.didCrash()}")
+                    (view?.parent as? ViewGroup)?.removeView(view)
+                    runCatching { view?.destroy() }
+                    if (webViewEpoch < 1) {
+                        webViewEpoch += 1
+                    } else {
+                        exitPreview()
+                    }
+                    return true
+                }
             }
         }
     }
 
     // WebView 的 isLightTheme 由上下文主题决定，深色切换时同步更新，避免滚动条等控件配色不匹配。
-    LaunchedEffect(dark) {
+    LaunchedEffect(webView, dark) {
         (webView.context as? ContextThemeWrapper)?.setTheme(webViewThemeRes(dark))
         webView.setBackgroundColor(bgColor)
     }
 
     DisposableEffect(webView) {
-        onDispose { webView.destroy() }
+        onDispose { runCatching { webView.destroy() } }
     }
 
-    LaunchedEffect(text, path, dark) {
+    LaunchedEffect(webView, text, path, dark) {
         val html = viewModel.buildHtml(text, dark)
-        webView.loadDataWithBaseURL(viewModel.baseUrl(path), html, "text/html", "utf-8", null)
+        webView.loadDataWithBaseURL(viewModel.baseUrl(path, execution), html, "text/html", "utf-8", null)
     }
 
-    BackHandler {
+    BackHandler(enabled = backHandlerEnabled) {
         if (webView.canGoBack()) webView.goBack() else exitPreview()
     }
 
-    AndroidView(factory = { webView }, modifier = modifier)
+    androidx.compose.runtime.key(webView) {
+        AndroidView(factory = { webView }, modifier = modifier)
+    }
 }
 
 private fun webViewThemeRes(dark: Boolean): Int =

@@ -5,7 +5,25 @@ import com.aicode.feature.agent.domain.model.AgentMessage
 import com.aicode.feature.agent.domain.model.ReasoningCapability
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.ToolCall
+import com.aicode.feature.settings.domain.model.ProviderKey
 import kotlinx.coroutines.flow.Flow
+
+/**
+ * 一次内置对话生成请求的不可变身份，随 Retrofit `@Tag` 传到共享 OkHttpClient，
+ * 供 `agent.http.before` 与 `agent.request.started` / `agent.request.finished` 关联。
+ *
+ * 只在工作流实际发起生成时创建，不写入 HTTP 头或进程级状态；同一逻辑请求的网络重试、
+ * 更换 Key 复用同一个实例，因此 `requestId` 保持不变。标题、压缩、测试、图片等辅助请求
+ * 没有可信的生成上下文，不创建该对象，hook payload 中对应字段为 null。
+ */
+data class AgentHttpRequestContext(
+    val runId: String,
+    val sessionId: String,
+    val scope: String,
+    val agentName: String?,
+    val mode: String,
+    val requestId: String
+)
 
 data class AIResponse(
     val content: String,
@@ -50,7 +68,8 @@ data class AIResponse(
      * 本轮模型直接输出的图片（Gemini Nano Banana 图像模型走 Interactions 时产出）。
      * 元素带 base64 数据；工作流负责落盘并构造 UI 附件。其他 provider / 模型恒为空。
      */
-    val images: List<AgentImage> = emptyList()
+    val images: List<AgentImage> = emptyList(),
+    val responseId: String? = null
 ) {
     val isTruncated: Boolean
         get() = stopReason in TRUNCATION_STOP_REASONS
@@ -86,9 +105,15 @@ data class AIResponse(
 }
 
 /**
- * 一次 Key 切换的结果：新 Key 与其在候选列表中的序号（1 起），供 adapter 改写凭据并通知 UI。
+ * 一次 Key 切换的结果：新 Key 条目与其在候选列表中的序号（1 起），供 adapter 改写凭据并通知 UI。
+ * [newBaseUrl] 为该条目实际生效的地址（覆盖为空时即提供商主地址）。
  */
-data class KeySwitchOutcome(val newKey: String, val newIndex: Int, val total: Int)
+data class KeySwitchOutcome(
+    val newEntry: ProviderKey,
+    val newBaseUrl: String,
+    val newIndex: Int,
+    val total: Int
+)
 
 /**
  * 所有候选 Key 都失败时抛出。文案已包含原始失败原因，交由上层原样展示。
@@ -103,9 +128,11 @@ class AllKeysFailedException(message: String, cause: Throwable? = null) : Except
  * [KeySwitched] 在多 Key 自动切换时推送，供 UI 提示本次请求已改用的 Key。
  */
 sealed class AIStreamChunk {
-    data class TextDelta(val text: String) : AIStreamChunk()
+    data class RequestQueued(val requestsAhead: Int) : AIStreamChunk()
+    object RequestStarted : AIStreamChunk()
+    data class TextDelta(val text: String, val messageId: String? = null) : AIStreamChunk()
     /** 模型新吐出的一小段思考过程（增量，非累积）。仅用于 UI 实时展示，不进入上下文回放。 */
-    data class ReasoningDelta(val text: String) : AIStreamChunk()
+    data class ReasoningDelta(val text: String, val messageId: String? = null) : AIStreamChunk()
     /**
      * 模型刚开始产出一次工具调用、工具名已经确定（参数还在流式传输中）。
      *
@@ -131,6 +158,7 @@ interface AIProvider {
      * Gemini 走 Interactions API（`v1beta/interactions`）。Anthropic 忽略。
      */
     var useResponseApi: Boolean
+
     var model: String
 
     /**
@@ -138,6 +166,21 @@ interface AIProvider {
      * 调用前由工作流设置；为空时元数据解析回退纯自动（拉取/内置/默认）。
      */
     var providerId: String
+
+    var requestConcurrencyLimiter: ProviderRequestConcurrencyLimiter?
+    var maxConcurrentRequests: Int
+
+    suspend fun <T> withRequestPermit(
+        onQueued: suspend (Int) -> Unit = {},
+        onAdmitted: suspend () -> Unit = {},
+        block: suspend () -> T
+    ): T {
+        val limiter = requestConcurrencyLimiter ?: run {
+            onAdmitted()
+            return block()
+        }
+        return limiter.withPermit(providerId, maxConcurrentRequests, onQueued, onAdmitted, block)
+    }
 
     /**
      * 当前会话 id，仅用于日志归档：调用前由工作流设置，[com.aicode.core.util.AILogger]
@@ -153,10 +196,16 @@ interface AIProvider {
     var customHeaders: Map<String, String>
 
     /**
+     * 当前使用的 Key 条目（值 + 覆盖地址 + 权重），由装配方设置、切换后由 [switchKeyOnFailure] 更新。
+     * 轮换按条目身份而不是 Key 值识别：同一条 Key 配不同中转时，才能各自独立地粘住、失败切换与冷却。
+     */
+    var keyEntry: ProviderKey?
+
+    /**
      * 多 Key 自动切换钩子，由工作流在装配 provider 时注入；为 null 表示不启用（如生图等旁路）。
-     * 入参为本次失败异常、当前使用的 Key、本次请求已试过的 Key 集合。返回非 null 表示已切到
-     * [KeySwitchOutcome.newKey]，adapter 应改写 [apiKey] 并重发；返回 null 表示不是「Key 不可用」
-     * 类失败或候选已用尽（用尽时实现方抛 [AllKeysFailedException]）。
+     * 入参为本次失败异常、当前 Key 条目的身份（[ProviderKey.id]）、本次请求已试过的条目身份集合。
+     * 返回非 null 表示已切到 [KeySwitchOutcome.newEntry]，adapter 应改写 [apiKey] 并重发；返回 null
+     * 表示不是「Key 不可用」类失败或候选已用尽（用尽时实现方抛 [AllKeysFailedException]）。
      */
     var keySwitcher: (suspend (Throwable, String, Set<String>) -> KeySwitchOutcome?)?
 
@@ -207,7 +256,8 @@ interface AIProvider {
         systemPrompt: String,
         messages: List<AgentMessage>,
         tools: List<AgentTool> = emptyList(),
-        reasoningEffort: String? = null
+        reasoningEffort: String? = null,
+        fastMode: Boolean = false
     ): AIResponse
 
     /**
@@ -215,13 +265,20 @@ interface AIProvider {
      * 本轮结束时以 [AIStreamChunk.Final] 给出聚合后的完整 [AIResponse]（含工具调用）。
      * 工具调用的 function-calling 语义与 [complete] 一致。
      * [reasoningEffort] 同 [complete]。
+     *
+     * [httpContext] 由工作流在发起对话生成时传入，adapter 以 Retrofit `@Tag` 附加到
+     * 实际 HTTP 请求；辅助调用为 null，生命周期与复用规则见 [AgentHttpRequestContext]。
      */
     fun completeStream(
         systemPrompt: String,
         messages: List<AgentMessage>,
         tools: List<AgentTool> = emptyList(),
-        reasoningEffort: String? = null
+        reasoningEffort: String? = null,
+        fastMode: Boolean = false,
+        httpContext: AgentHttpRequestContext? = null
     ): Flow<AIStreamChunk>
+
+    suspend fun close() = Unit
 }
 
 private val VERSION_SEGMENT_REGEX = Regex("""^v\d+.*$""", RegexOption.IGNORE_CASE)
@@ -285,15 +342,21 @@ fun fixedTemperature(modelId: String): Float? {
  */
 /**
  * 上报一次 Key 失败并切到下一个可用 Key。返回 null 表示 [keySwitcher] 未注入、判定为非 Key 故障、
- * 或没有可切换的候选；切换成功时改写 [AIProvider.apiKey] 并把新 Key 并入 [triedKeys]。
+ * 或没有可切换的候选；切换成功时改写 [AIProvider.apiKey]、[AIProvider.baseUrl] 与 [AIProvider.keyEntry]，
+ * 并把新条目身份并入 [triedKeys]。
  */
 suspend fun AIProvider.switchKeyOnFailure(error: Throwable, triedKeys: MutableSet<String>): KeySwitchOutcome? {
     val switcher = keySwitcher ?: return null
-    val outcome = switcher(error, apiKey, triedKeys) ?: return null
-    apiKey = outcome.newKey
-    triedKeys += outcome.newKey
+    val outcome = switcher(error, currentKeyId(), triedKeys) ?: return null
+    apiKey = outcome.newEntry.value
+    baseUrl = outcome.newBaseUrl
+    keyEntry = outcome.newEntry
+    triedKeys += outcome.newEntry.id
     return outcome
 }
+
+/** 当前 Key 条目的轮换身份；装配方未设置条目（如直接构造 adapter）时退回 Key 值本身。 */
+fun AIProvider.currentKeyId(): String = keyEntry?.id ?: apiKey
 
 fun joinUrl(baseUrl: String, path: String): String {
     val base = baseUrl.trim().trimEnd('/')

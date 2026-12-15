@@ -11,6 +11,7 @@ import com.aicode.feature.agent.data.local.database.AgentDatabase
 import com.aicode.feature.agent.data.local.entity.AgentMessageEntity
 import com.aicode.feature.agent.data.local.entity.ChatSessionEntity
 import com.aicode.feature.agent.data.local.entity.TodoItemEntity
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
 import com.aicode.feature.agent.domain.mcp.McpConfigRepository
 import com.aicode.feature.agent.domain.mcp.McpManager
 import com.aicode.feature.agent.domain.permission.PermissionRulesRepository
@@ -30,8 +31,10 @@ import com.aicode.feature.backup.domain.RestoreStats
 import com.aicode.feature.backup.domain.TodoItemDto
 import com.aicode.feature.backup.domain.WorkspaceBackupMeta
 import com.aicode.feature.backup.domain.toMetadata
+import com.aicode.feature.plugin.runtime.PluginBackupArchiveService
 import com.aicode.feature.settings.data.local.dao.AIProviderDao
 import com.aicode.feature.settings.data.local.entity.AIProviderEntity
+import com.aicode.feature.settings.domain.model.DEFAULT_PROVIDER_MAX_CONCURRENT_REQUESTS
 import com.aicode.feature.settings.data.repository.CompactionModelSettingsRepository
 import com.aicode.feature.settings.data.repository.AgentSoundSettingsRepository
 import com.aicode.feature.settings.data.repository.GeneralSettingsRepository
@@ -47,8 +50,10 @@ import com.aicode.feature.workspace.data.local.dao.RemoteConnectionDao
 import com.aicode.feature.workspace.data.local.entity.RemoteConnectionEntity
 import com.aicode.feature.workspace.data.local.entity.RemoteMountEntity
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
+import com.aicode.feature.workspace.domain.FileReadTooLargeException
 import com.aicode.feature.workspace.domain.model.RemoteProtocol
 import com.aicode.feature.workspace.domain.model.Workspace
+import com.aicode.feature.workspace.domain.model.WorkspaceRef
 import com.aicode.feature.workspace.domain.model.WorkspaceType
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
@@ -56,6 +61,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
@@ -94,7 +102,8 @@ class BackupManagerImpl @Inject constructor(
     private val visionModelSettingsRepository: VisionModelSettingsRepository,
     private val compactionModelSettingsRepository: CompactionModelSettingsRepository,
     private val syncSettingsRepository: SyncSettingsRepository,
-    private val workspaceRepository: WorkspaceRepository
+    private val workspaceRepository: WorkspaceRepository,
+    private val pluginArchive: PluginBackupArchiveService
 ) : BackupManager {
 
     private val json = Json {
@@ -109,21 +118,31 @@ class BackupManagerImpl @Inject constructor(
         context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: ""
     }.getOrDefault("")
 
-    override suspend fun export(password: CharArray?, options: BackupOptions, output: OutputStream) {
+    override suspend fun export(
+        password: CharArray?,
+        options: BackupOptions,
+        output: OutputStream,
+        pluginIds: Set<String>
+    ) {
         withContext(Dispatchers.IO) {
             val pw = password?.takeIf { it.isNotEmpty() }
-            if (pw == null) {
-                writeTarGz(output, options)
-                return@withContext
-            }
-            val temp = createTempFile()
+            val sections = pluginArchive.prepareExport(pluginIds)
             try {
-                FileOutputStream(temp).buffered().use { writeTarGz(it, options) }
-                FileInputStream(temp).buffered().use { input ->
-                    BackupCrypto.encryptStream(input, output, pw)
+                if (pw == null) {
+                    writeTarGz(output, options, sections)
+                    return@withContext
+                }
+                val temp = createTempFile()
+                try {
+                    FileOutputStream(temp).buffered().use { writeTarGz(it, options, sections) }
+                    FileInputStream(temp).buffered().use { input ->
+                        BackupCrypto.encryptStream(input, output, pw)
+                    }
+                } finally {
+                    temp.delete()
                 }
             } finally {
-                temp.delete()
+                pluginArchive.cleanupExport(sections)
             }
         }
     }
@@ -281,7 +300,11 @@ class BackupManagerImpl @Inject constructor(
 
     // ── 导出辅助 ──────────────────────────────────────────────
 
-    private suspend fun writeTarGz(output: OutputStream, options: BackupOptions) {
+    private suspend fun writeTarGz(
+        output: OutputStream,
+        options: BackupOptions,
+        pluginSections: List<PluginBackupArchiveService.Section>
+    ) {
         val stream = object : FilterOutputStream(output) {
             override fun write(bytes: ByteArray, offset: Int, length: Int) {
                 out.write(bytes, offset, length)
@@ -334,6 +357,7 @@ class BackupManagerImpl @Inject constructor(
                             }
                         }
                     }
+                    writePluginSections(tar, pluginSections)
                 }
             }
         }
@@ -385,6 +409,32 @@ class BackupManagerImpl @Inject constructor(
         tar.putArchiveEntry(entry)
         tar.write(content)
         tar.closeArchiveEntry()
+    }
+
+    /** 把插件写入的暂存目录打包为 `plugins/<pluginId>/…` 区段。 */
+    private fun writePluginSections(
+        tar: TarArchiveOutputStream,
+        sections: List<PluginBackupArchiveService.Section>
+    ) {
+        sections.forEach { section ->
+            var total = 0L
+            for (relative in pluginArchive.listExportFiles(section)) {
+                if (!pluginArchive.isValidSectionPath(relative)) continue
+                val remaining = MAX_PLUGIN_TOTAL_BYTES - total
+                if (remaining == 0L) break
+                val limit = minOf(MAX_PLUGIN_FILE_BYTES, remaining)
+                val bytes = try {
+                    pluginArchive.readExportFile(section, relative, limit)
+                } catch (e: FileReadTooLargeException) {
+                    FileLogger.w(TAG, "跳过超过读取上限的插件文件: ${section.pluginId}/$relative (${limit}B)")
+                    continue
+                } catch (e: Exception) {
+                    continue
+                }
+                writeTarEntry(tar, "$PLUGIN_PREFIX${section.pluginId}/$relative", bytes)
+                total += bytes.size
+            }
+        }
     }
 
     /**
@@ -483,63 +533,103 @@ class BackupManagerImpl @Inject constructor(
 
     private suspend fun restoreFromTar(tar: TarArchiveInputStream, selectedWorkspaces: Set<String>?): RestoreStats {
         val restoreMapping = mutableMapOf<String, Workspace>()
+        val importedPlugins = mutableSetOf<String>()
+        val pluginDirs = mutableMapOf<String, String?>()
+        val pluginBytes = mutableMapOf<String, Long>()
         var metadata: BackupMetadata? = null
         var stats = RestoreStats()
-        var entry = tar.nextEntry
-        while (entry != null) {
-            when (entry.name) {
-                FILE_LEGACY_SNAPSHOT -> {
-                    val plain = tar.readBytes()
-                    val snapshot = json.decodeFromString(BackupSnapshot.serializer(), String(plain, Charsets.UTF_8))
-                    checkVersion(snapshot.schemaVersion)
-                    return restoreLegacy(snapshot)
-                }
-                FILE_METADATA -> {
-                    val plain = tar.readBytes()
-                    metadata = json.decodeFromString(BackupMetadata.serializer(), String(plain, Charsets.UTF_8))
-                    checkVersion(metadata.schemaVersion)
-                }
-                FILE_SESSIONS -> {
-                    val count = restoreJsonl(tar, ChatSessionDto.serializer()) { dtos ->
-                        chatSessionDao.upsertAll(
-                            dtos.map { dto ->
-                                dto.copy(
-                                    workspacePath = resolveSessionWorkspace(dto.workspacePath, restoreMapping)
-                                ).toEntity()
-                            }
-                        )
+        try {
+            var entry = tar.nextEntry
+            while (entry != null) {
+                when (entry.name) {
+                    FILE_LEGACY_SNAPSHOT -> {
+                        val plain = tar.readBytes()
+                        val snapshot = json.decodeFromString(BackupSnapshot.serializer(), String(plain, Charsets.UTF_8))
+                        checkVersion(snapshot.schemaVersion)
+                        return restoreLegacy(snapshot)
                     }
-                    FileLogger.i(TAG, "恢复会话 $count 条")
-                    stats += RestoreStats(chatSessions = count)
-                }
-                FILE_MESSAGES -> {
-                    val count = restoreJsonl(tar, AgentMessageDto.serializer()) { dtos ->
-                        agentMessageDao.insertAll(dtos.map { it.toEntity() })
+                    FILE_METADATA -> {
+                        val plain = tar.readBytes()
+                        metadata = json.decodeFromString(BackupMetadata.serializer(), String(plain, Charsets.UTF_8))
+                        checkVersion(metadata.schemaVersion)
                     }
-                    FileLogger.i(TAG, "恢复消息 $count 条")
-                    stats += RestoreStats(agentMessages = count)
-                }
-                FILE_TODOS -> {
-                    val count = restoreJsonl(tar, TodoItemDto.serializer()) { dtos ->
-                        todoItemDao.upsertAll(dtos.map { it.toEntity() })
+                    FILE_SESSIONS -> {
+                        val count = restoreJsonl(tar, ChatSessionDto.serializer()) { dtos ->
+                            chatSessionDao.upsertAll(
+                                dtos.map { dto -> restoreSessionWorkspace(dto, restoreMapping).toEntity() }
+                            )
+                        }
+                        FileLogger.i(TAG, "恢复会话 $count 条")
+                        stats += RestoreStats(chatSessions = count)
                     }
-                    FileLogger.i(TAG, "恢复待办 $count 条")
-                    stats += RestoreStats(todoItems = count)
-                }
-                else -> {
-                    if (entry.name.startsWith(WORKSPACE_PREFIX)) {
-                        stats += restoreWorkspaceEntry(tar, entry.name, selectedWorkspaces, restoreMapping)
+                    FILE_MESSAGES -> {
+                        val count = restoreJsonl(tar, AgentMessageDto.serializer()) { dtos ->
+                            agentMessageDao.insertAll(dtos.map { it.toEntity() })
+                        }
+                        FileLogger.i(TAG, "恢复消息 $count 条")
+                        stats += RestoreStats(agentMessages = count)
+                    }
+                    FILE_TODOS -> {
+                        val count = restoreJsonl(tar, TodoItemDto.serializer()) { dtos ->
+                            todoItemDao.upsertAll(dtos.map { it.toEntity() })
+                        }
+                        FileLogger.i(TAG, "恢复待办 $count 条")
+                        stats += RestoreStats(todoItems = count)
+                    }
+                    else -> {
+                        when {
+                            entry.name.startsWith(WORKSPACE_PREFIX) ->
+                                stats += restoreWorkspaceEntry(tar, entry.name, selectedWorkspaces, restoreMapping)
+                            entry.name.startsWith(PLUGIN_PREFIX) ->
+                                restorePluginEntry(tar, entry, importedPlugins, pluginDirs, pluginBytes)
+                        }
                     }
                 }
+                entry = tar.nextEntry
             }
-            entry = tar.nextEntry
+            val meta = metadata ?: run {
+                FileLogger.e(TAG, "导入失败：tar 中缺少 metadata.json")
+                error("不是有效的 AiCode 备份文件：缺少 metadata.json")
+            }
+            FileLogger.i(TAG, "tar 解析完成，开始还原元数据段")
+            val finalStats = stats + restoreMeta(meta)
+            pluginArchive.finishImport(importedPlugins, finalStats.toJson())
+            return finalStats
+        } finally {
+            pluginArchive.cleanupImport(importedPlugins)
         }
-        val meta = metadata ?: run {
-            FileLogger.e(TAG, "导入失败：tar 中缺少 metadata.json")
-            error("不是有效的 AiCode 备份文件：缺少 metadata.json")
-        }
-        FileLogger.i(TAG, "tar 解析完成，开始还原元数据段")
-        return stats + restoreMeta(meta)
+    }
+
+    /**
+     * 还原 `plugins/<pluginId>/<相对路径>` 区段：只写入选中的插件数据目录，
+     * 由插件在 `backup.import.finished` 中自行写回真实路径。
+     */
+    private suspend fun restorePluginEntry(
+        tar: TarArchiveInputStream,
+        entry: TarArchiveEntry,
+        imported: MutableSet<String>,
+        dirs: MutableMap<String, String?>,
+        bytesByPlugin: MutableMap<String, Long>
+    ) {
+        if (entry.isDirectory) return
+        val segments = entry.name.split("/", limit = 3)
+        if (segments.size != 3) return
+        val pluginId = segments[1]
+        val relative = segments[2]
+        if (!pluginArchive.isValidSectionPath(relative)) return
+        val dir = if (dirs.containsKey(pluginId)) {
+            dirs[pluginId]
+        } else {
+            pluginArchive.importTarget(pluginId).also { dirs[pluginId] = it }
+        } ?: return
+        val size = entry.size
+        if (size < 0 || size > MAX_PLUGIN_FILE_BYTES) return
+        val used = bytesByPlugin[pluginId] ?: 0L
+        if (used + size > MAX_PLUGIN_TOTAL_BYTES) return
+        val bytes = tar.readBytes()
+        pluginArchive.writeImportFile(dir, relative, bytes)
+        bytesByPlugin[pluginId] = used + bytes.size
+        imported += pluginId
     }
 
     /** 逐行解析 jsonl 条目，每 [PAGE_SIZE] 条回调一次批量插入；返回该文件的总条数。 */
@@ -596,9 +686,7 @@ class BackupManagerImpl @Inject constructor(
             // 按备份中的工作区路径逐个解析到目标工作区（不存在则自动创建空工作区），不再全部塞进当前工作区。
             val restoreMapping = mutableMapOf<String, Workspace>()
             chatSessionDao.upsertAll(
-                snapshot.chatSessions.map {
-                    it.copy(workspacePath = resolveSessionWorkspace(it.workspacePath, restoreMapping)).toEntity()
-                }
+                snapshot.chatSessions.map { restoreSessionWorkspace(it, restoreMapping).toEntity() }
             )
         }
         if (snapshot.agentMessages.isNotEmpty()) {
@@ -727,23 +815,34 @@ class BackupManagerImpl @Inject constructor(
         return resolved
     }
 
-    /**
-     * 解析某会话在备份中的原始工作区路径到目标设备的工作区：
-     * 1. 现有工作区路径与备份一致（同设备重装场景，内部/外部本地都能对上）直接复用；
-     * 2. 否则按路径末段当作工作区名，经 [resolveWorkspaceForRestore] 复用同名内部工作区或自动创建空工作区；
-     * 3. 路径为空或解析失败（如无法创建）时兜底回当前工作区。
-     */
-    private suspend fun resolveSessionWorkspace(
-        backupWorkspacePath: String,
+    private suspend fun restoreSessionWorkspace(
+        dto: ChatSessionDto,
         restoreMapping: MutableMap<String, Workspace>
-    ): String {
-        if (backupWorkspacePath.isBlank()) return workspaceRepository.currentPath()
-        workspaceRepository.workspaces.value
-            .firstOrNull { it.path == backupWorkspacePath && it.name !in restoreMapping.keys }
-            ?.let { return it.path }
-        val name = backupWorkspacePath.trimEnd('/').substringAfterLast('/')
-        if (name.isEmpty()) return workspaceRepository.currentPath()
-        return resolveWorkspaceForRestore(name, restoreMapping)?.path ?: workspaceRepository.currentPath()
+    ): ChatSessionDto {
+        val sourceRef = dto.backendInstanceId?.let { instance -> dto.workspaceId?.let { WorkspaceRef(instance, it) } }
+        val path = dto.workspacePath
+        val name = path.trimEnd('/').substringAfterLast('/')
+        val workspaces = workspaceRepository.workspaces.value
+        val exact = sourceRef?.let { ref -> workspaces.firstOrNull { it.ref == ref } }
+        val localBackend = ExecutionBackendRegistry.BUILTIN_LOCAL_PROOT_ID
+        val target = exact ?: if (sourceRef == null) {
+            when {
+                path.isBlank() -> workspaceRepository.activeWorkspace()
+                workspaces.count { it.path == path } > 1 -> null
+                else -> workspaces.singleOrNull { it.path == path }
+                    ?: name.takeIf { it.isNotBlank() }?.let { resolveWorkspaceForRestore(it, restoreMapping) }
+            }
+        } else if ((sourceRef.backendInstanceId == localBackend || sourceRef.backendInstanceId.startsWith("$localBackend:")) &&
+            workspaces.any { it.backendId == localBackend } && name.isNotBlank()
+        ) {
+            workspaces.singleOrNull { it.path == path } ?: resolveWorkspaceForRestore(name, restoreMapping)
+        } else {
+            // 同路径可能来自另一台 SSH 服务器；没有原身份时保留为离线会话。
+            null
+        }
+        return target?.let {
+            dto.copy(workspacePath = it.path, backendInstanceId = it.ref.backendInstanceId, workspaceId = it.ref.workspaceId)
+        } ?: dto
     }
 
     /** 防路径穿越：工作区必须是本地目录，且相对路径规范化后仍位于其内。 */
@@ -770,6 +869,7 @@ class BackupManagerImpl @Inject constructor(
         isEnabled = isEnabled,
         useFullUrl = useFullUrl,
         useResponseApi = useResponseApi,
+        useResponseWebSocket = useResponseWebSocket,
         anthropicCacheBreakpoints = anthropicCacheBreakpoints,
         openaiChatCacheKey = openaiChatCacheKey,
         dashboardScriptPath = dashboardScriptPath,
@@ -781,7 +881,8 @@ class BackupManagerImpl @Inject constructor(
         keyFailoverThreshold = keyFailoverThreshold,
         keyCooldownMinutes = keyCooldownMinutes,
         scriptParams = KeystoreCipher.decryptString(scriptParams),
-        keySwitchStatusCodes = keySwitchStatusCodes
+        keySwitchStatusCodes = keySwitchStatusCodes,
+        maxConcurrentRequests = maxConcurrentRequests
     )
 
     private fun ProviderDto.toEntity() = AIProviderEntity(
@@ -796,6 +897,7 @@ class BackupManagerImpl @Inject constructor(
         isEnabled = isEnabled,
         useFullUrl = useFullUrl,
         useResponseApi = useResponseApi,
+        useResponseWebSocket = useResponseWebSocket ?: false,
         anthropicCacheBreakpoints = anthropicCacheBreakpoints ?: true,
         openaiChatCacheKey = openaiChatCacheKey ?: false,
         dashboardScriptPath = dashboardScriptPath ?: "",
@@ -807,7 +909,9 @@ class BackupManagerImpl @Inject constructor(
         keyFailoverThreshold = keyFailoverThreshold ?: 2,
         keyCooldownMinutes = keyCooldownMinutes ?: 5,
         scriptParams = KeystoreCipher.encryptString(scriptParams ?: ""),
-        keySwitchStatusCodes = keySwitchStatusCodes ?: ""
+        keySwitchStatusCodes = keySwitchStatusCodes ?: "",
+        maxConcurrentRequests = (maxConcurrentRequests ?: DEFAULT_PROVIDER_MAX_CONCURRENT_REQUESTS)
+            .coerceAtLeast(0)
     )
 
     private fun RemoteConnectionEntity.toDto() = RemoteConnectionDto(
@@ -832,20 +936,42 @@ class BackupManagerImpl @Inject constructor(
 
     private fun ChatSessionEntity.toDto() = ChatSessionDto(
         id = id, title = title, createdAt = createdAt, updatedAt = updatedAt, workspacePath = workspacePath,
-        mode = mode, modeBeforePlan = modeBeforePlan, reasoningEffort = reasoningEffort, providerId = providerId,
-        model = model, isPinned = isPinned, parentId = parentId, subagentType = subagentType
+        mode = mode, modeBeforePlan = modeBeforePlan, reasoningEffort = reasoningEffort, fastMode = fastMode, providerId = providerId,
+        model = model, isPinned = isPinned, parentId = parentId, subagentType = subagentType,
+        workflowId = workflowId, workflowState = workflowState,
+        backendInstanceId = backendInstanceId, workspaceId = workspaceId
     )
 
     private fun ChatSessionDto.toEntity() = ChatSessionEntity(
         id = id, title = title, createdAt = createdAt, updatedAt = updatedAt, workspacePath = workspacePath,
-        mode = mode, modeBeforePlan = modeBeforePlan, reasoningEffort = reasoningEffort, providerId = providerId,
-        model = model, isPinned = isPinned, parentId = parentId, subagentType = subagentType
+        mode = mode, modeBeforePlan = modeBeforePlan, reasoningEffort = reasoningEffort, fastMode = fastMode, providerId = providerId,
+        model = model, isPinned = isPinned, parentId = parentId, subagentType = subagentType,
+        workflowId = workflowId, workflowState = workflowState,
+        backendInstanceId = backendInstanceId, workspaceId = workspaceId
     )
 
     private fun AgentMessageEntity.toDto() = AgentMessageDto(
-        id, sessionId, role, content, timestamp, toolCallsJson, toolCallId, toolName, toolArgs,
-        isError, reasoning, signature, attachmentsJson, isCompacted, isContextSummary, isCompactionMarker,
-        thinkingBlocksJson, isContextExcluded, compactedBySummaryId
+        id = id,
+        sessionId = sessionId,
+        role = role,
+        content = content,
+        timestamp = timestamp,
+        toolCallsJson = toolCallsJson,
+        toolCallId = toolCallId,
+        toolName = toolName,
+        toolArgs = toolArgs,
+        isError = isError,
+        reasoning = reasoning,
+        signature = signature,
+        attachmentsJson = attachmentsJson,
+        isCompacted = isCompacted,
+        isContextSummary = isContextSummary,
+        isCompactionMarker = isCompactionMarker,
+        thinkingBlocksJson = thinkingBlocksJson,
+        isContextExcluded = isContextExcluded,
+        compactedBySummaryId = compactedBySummaryId,
+        ttfbMillis = ttfbMillis,
+        generationWindowMillis = generationWindowMillis
     )
 
     private fun AgentMessageDto.toEntity(): AgentMessageEntity {
@@ -861,7 +987,9 @@ class BackupManagerImpl @Inject constructor(
             isError, reasoning, signature, attachmentsJson, isCompacted && !excluded, summary, isCompactionMarker,
             thinkingBlocksJson = thinkingBlocksJson,
             isContextExcluded = excluded,
-            compactedBySummaryId = if (excluded) null else compactedBySummaryId
+            compactedBySummaryId = if (excluded) null else compactedBySummaryId,
+            ttfbMillis = ttfbMillis,
+            generationWindowMillis = generationWindowMillis
         )
     }
 
@@ -884,6 +1012,18 @@ class BackupManagerImpl @Inject constructor(
     private fun TodoItemEntity.toDto() = TodoItemDto(id, sessionId, subject, description, status, priority, order, createdAt, updatedAt)
     private fun TodoItemDto.toEntity() = TodoItemEntity(id, sessionId, subject, description, status, priority, order, createdAt, updatedAt)
 
+    private fun RestoreStats.toJson(): JsonObject = buildJsonObject {
+        put("providers", providers)
+        put("remoteConnections", remoteConnections)
+        put("remoteMounts", remoteMounts)
+        put("chatSessions", chatSessions)
+        put("agentMessages", agentMessages)
+        put("todoItems", todoItems)
+        put("mcpServers", mcpServers)
+        put("globalPermissionRules", globalPermissionRules)
+        put("workspaceFiles", workspaceFiles)
+    }
+
     private companion object {
         const val TAG = "BackupManager"
         const val PAGE_SIZE = 500
@@ -893,6 +1033,9 @@ class BackupManagerImpl @Inject constructor(
         const val FILE_TODOS = "todoItems.jsonl"
         const val FILE_LEGACY_SNAPSHOT = "snapshot.json"
         const val WORKSPACE_PREFIX = "workspaces/"
+        const val PLUGIN_PREFIX = "plugins/"
+        const val MAX_PLUGIN_FILE_BYTES = 8L * 1024 * 1024
+        const val MAX_PLUGIN_TOTAL_BYTES = 64L * 1024 * 1024
     }
 }
 

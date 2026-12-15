@@ -1,6 +1,8 @@
 package com.aicode.feature.workspace.domain
 
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.nio.charset.Charset
 
@@ -18,6 +20,14 @@ data class FileEntry(
     val permissions: String = "---"
 )
 
+enum class AgentConfigKind { SKILLS, AGENTS }
+
+data class AgentConfigSnapshot(
+    val identity: String,
+    val revision: String,
+    val files: Map<String, String>
+)
+
 /**
  * 文件读写后端抽象：把"在哪读写文件"从硬编码的本地 java.io.File 解耦。
  *
@@ -33,6 +43,12 @@ data class FileEntry(
  * [copyToLocal] 拿到本地临时文件再处理——远程模式下会 SFTP 下载到临时目录。
  */
 interface FileAccessProvider {
+
+    fun agentConfigSnapshot(path: String, kind: AgentConfigKind, forceRefresh: Boolean = false): AgentConfigSnapshot? = null
+
+    fun cachedAgentConfigSnapshot(path: String, kind: AgentConfigKind): AgentConfigSnapshot? = null
+
+    fun invalidateAgentConfigCache(path: String? = null) {}
 
     /**
      * 读取文件全文文本。文件不存在时抛 [NoSuchFileException]。
@@ -106,6 +122,17 @@ interface FileAccessProvider {
      */
     fun readBytes(path: String): ByteArray
 
+    /** 读取前及读取过程中都限制大小；超出 [maxBytes] 抛 [FileReadTooLargeException]。 */
+    fun readBytes(path: String, maxBytes: Long): ByteArray
+
+    /**
+     * 按后端文件系统语义逐段解析路径，返回可用于相等/祖先比较的绝对身份路径。
+     * 允许不存在的末级路径；不得先词法消除 `..`，以免改变 `link/..` 的含义。
+     * [followFinalLink] 为 false 时保留末级符号链接本身，父路径仍解析链接。
+     * 返回值只用于比较，不应作为后端操作的输入（本地可能返回宿主路径）。
+     */
+    fun resolvePath(path: String, followFinalLink: Boolean = true): String
+
     /**
      * 写入文件原始字节。父目录不存在则自动创建。[overwrite] 为 false 且文件已存在时抛 [FileAlreadyExistsException]。
      * 供 [GenerateImageTool] 等需要落盘二进制数据（图片等）的工具使用，也用于上传附件等二进制写入；
@@ -123,8 +150,8 @@ interface FileAccessProvider {
     /**
      * 把文件复制到本地临时文件并返回其 [File]。
      * 本地模式直接返回映射后的宿主 [File]（不复制）；
-     * 远程模式 SFTP 下载到缓存目录，返回本地临时文件。
-     * 供 [ViewImageTool]（需本地路径喂 BitmapFactory）等使用。
+     * 远程模式 SFTP 下载到随机缓存目录，返回保留原文件名的本地文件。
+     * 供 [ViewImageTool]（需本地路径喂 BitmapFactory）及外部文件打开等场景使用。
      */
     fun copyToLocal(path: String): File
 
@@ -161,6 +188,12 @@ interface FileAccessProvider {
     /** 获取父目录路径（容器路径形式）。 */
     fun parentPath(path: String): String?
 
+    /**
+     * 访问 [path] 时应使用的后端。跨后端复制用它决定源/目标 provider；
+     * 单一实现直接返回自身，委托层按路径路由。
+     */
+    fun backendFor(path: String): FileAccessProvider = this
+
     /** 把内部真实路径还原为 AI 视角的容器路径（回显用）。 */
     fun toDisplayPath(path: String): String
 }
@@ -182,6 +215,25 @@ internal fun sha256Fingerprint(bytes: ByteArray): String {
             append(HEX_CHARS[v and 0x0F])
         }
     }
+}
+
+class FileReadTooLargeException(val maxBytes: Long) : IOException("file exceeds $maxBytes bytes")
+
+internal fun InputStream.readBytesBounded(maxBytes: Long): ByteArray {
+    require(maxBytes in 0..Int.MAX_VALUE.toLong())
+    val out = ByteArrayOutputStream()
+    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+    var total = 0L
+    while (true) {
+        val length = minOf(buffer.size.toLong(), maxBytes - total + 1).toInt()
+        val count = read(buffer, 0, length)
+        if (count < 0) break
+        if (count == 0) continue
+        total += count
+        if (total > maxBytes) throw FileReadTooLargeException(maxBytes)
+        out.write(buffer, 0, count)
+    }
+    return out.toByteArray()
 }
 
 private const val HEX_CHARS = "0123456789abcdef"

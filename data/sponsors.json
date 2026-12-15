@@ -1,0 +1,30 @@
+{
+  "methods": [
+    {
+      "id": "afdian",
+      "name": {
+        "zh": "爱发电",
+        "en": "Afdian"
+      },
+      "url": "https://ifdian.net/a/jieapi",
+      "icon": "heart"
+    }
+  ],
+  "users": [
+    {
+      "name": "arsnyeon"
+    },
+    {
+      "name": "夕白"
+    },
+    {
+      "name": "孜恋"
+    },
+    {
+      "name": "枫叶"
+    },
+    {
+      "name": "夏夜晚风"
+    }
+  ]
+}

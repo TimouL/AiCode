@@ -53,6 +53,12 @@ class ModelMetadataService @Inject constructor(
             mergeCustom(providerId, modelId, auto)
         }
 
+    /** 仅按目录/内置规则识别（不含自定义覆盖），供「手动添加模型」自动填充与重置为默认元数据。 */
+    suspend fun resolveAuto(type: ProviderType, modelId: String): ModelMetadata =
+        withContext(Dispatchers.IO) {
+            findMetadata(loadCatalog(), type, modelId) ?: default(type, modelId)
+        }
+
     suspend fun resolveAll(providerId: String, type: ProviderType, modelIds: List<String>): Map<String, ModelMetadata> =
         withContext(Dispatchers.IO) {
             val catalog = loadCatalog()
@@ -89,7 +95,8 @@ class ModelMetadataService @Inject constructor(
                 else -> null
             } ?: return@withContext
             if (body.isBlank()) return@withContext
-            runCatching { catalogLock.withLock { parseCatalogWithDiagnostics(body, "refresh").also { cached = it } } }
+            // 解析放在锁外：持锁解析 5MB 目录会让同时进来的 resolve（发送消息前的必经路径）一直排队。
+            runCatching { parseCatalogWithDiagnostics(body, "refresh").also { fresh -> catalogLock.withLock { cached = fresh } } }
                 .onFailure { FileLogger.w(TAG, "解析模型元数据失败", it) }
         }
     }

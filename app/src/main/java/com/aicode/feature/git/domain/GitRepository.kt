@@ -11,6 +11,7 @@ import com.aicode.feature.git.domain.model.GraphCommit
 import com.aicode.feature.git.domain.model.GitStash
 import com.aicode.feature.git.domain.model.GitStatus
 import com.aicode.feature.git.domain.model.GitTag
+import com.aicode.feature.settings.data.repository.ExecutionModeHolder
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -34,7 +35,8 @@ private const val TAG = "GitRepository"
 @Singleton
 class GitRepository @Inject constructor(
     private val engine: CommandEngine,
-    private val workspaceRepository: WorkspaceRepository
+    private val workspaceRepository: WorkspaceRepository,
+    private val executionModeHolder: ExecutionModeHolder
 ) {
     /** 当前选中的 git 仓库路径；null 表示未指定（用工作区根）。 */
     @Volatile
@@ -59,8 +61,12 @@ class GitRepository @Inject constructor(
         vararg args: String
     ): String = gitRaw(args)
 
-    /** 当前 git 命令的执行目录：选中了子目录仓库用其路径，否则工作区根。 */
-    private fun repoCwd(): String = currentRepoPath ?: workspaceRepository.currentPath()
+    /** 当前 git 命令的执行目录：选中了当前工作区内的子目录仓库才使用其路径，否则回到工作区根。 */
+    private fun repoCwd(): String {
+        val workspace = workspaceRepository.currentPath().trimEnd('/')
+        val selected = currentRepoPath?.trimEnd('/')
+        return selected?.takeIf { it == workspace || it.startsWith("$workspace/") } ?: workspace
+    }
 
     /** 设置当前选中的 git 仓库路径（null 回到工作区根）。 */
     fun setRepoPath(path: String?) {
@@ -75,10 +81,12 @@ class GitRepository @Inject constructor(
     suspend fun discoverRepos(): List<String> {
         val root = workspaceRepository.currentPath()
         val candidates = mutableListOf(root)
-        runCatching {
-            java.io.File(root).listFiles { f -> f.isDirectory }
-                ?.sortedBy { it.name }
-                ?.forEach { candidates.add(it.absolutePath) }
+        if (!executionModeHolder.capabilities().isRemoteEnvironment) {
+            runCatching {
+                java.io.File(root).listFiles { f -> f.isDirectory }
+                    ?.sortedBy { it.name }
+                    ?.forEach { candidates.add(it.absolutePath) }
+            }
         }
         return candidates.filter { isGitRepo(it) }
     }
@@ -95,6 +103,7 @@ class GitRepository @Inject constructor(
      * 本地模式用 File 列；远程模式下 File 操作无效（路径是远程的），runCatching 捕获后返回空。
      */
     fun listSubdirectories(): List<String> {
+        if (executionModeHolder.capabilities().isRemoteEnvironment) return emptyList()
         val root = workspaceRepository.currentPath()
         return runCatching {
             java.io.File(root).listFiles { f -> f.isDirectory }
@@ -312,7 +321,7 @@ class GitRepository @Inject constructor(
         limit: Int = GRAPH_PAGE_SIZE
     ): GitGraph = withContext(Dispatchers.Default) {
         val skip = existingCommits.size
-        val logRaw = runCatching { git("log", "--pretty=format:%H%x1f%h%x1f%an%x1f%ar%x1f%s%x1f%P%x1f%b", "--skip", skip.toString(), "-n", limit.toString()) }
+        val logRaw = runCatching { git("log", "--topo-order", "--pretty=format:%H%x1f%h%x1f%an%x1f%ar%x1f%s%x1f%P%x1f%b", "--skip", skip.toString(), "-n", limit.toString()) }
             .getOrDefault("")
         if (logRaw.isBlank() || logRaw.startsWith("fatal:")) {
             return@withContext if (existingCommits.isEmpty()) GitGraph.EMPTY
@@ -701,8 +710,9 @@ class GitRepository @Inject constructor(
      * 空值跳过对应项不动现有配置。由 UI 在用户保存身份时显式调用。
      */
     suspend fun setUserIdentity(name: String, email: String) {
-        if (name.isNotBlank()) gitChecked("config", if (hasLocalConfig("user.name")) "--local" else "--global", "user.name", name)
-        if (email.isNotBlank()) gitChecked("config", if (hasLocalConfig("user.email")) "--local" else "--global", "user.email", email)
+        val scope = if (hasLocalConfig("user.name") || hasLocalConfig("user.email")) "--local" else "--global"
+        if (name.isNotBlank()) gitChecked("config", scope, "user.name", name)
+        if (email.isNotBlank()) gitChecked("config", scope, "user.email", email)
     }
 
     /** 当前工作区是否有项目级（`--local`）配置值。非 git 仓库或无值时返回 false。 */

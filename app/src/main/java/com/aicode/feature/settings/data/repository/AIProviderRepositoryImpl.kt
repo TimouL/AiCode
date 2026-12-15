@@ -6,10 +6,7 @@ import com.aicode.feature.agent.data.local.database.AgentDatabase
 import com.aicode.feature.settings.data.local.dao.AIProviderDao
 import com.aicode.feature.settings.data.local.entity.AIProviderEntity
 import com.aicode.feature.settings.domain.model.AIProviderConfig
-import com.aicode.feature.settings.domain.model.DEFAULT_KEY_WEIGHT
 import com.aicode.feature.settings.domain.model.KeyRotationStrategy
-import com.aicode.feature.settings.domain.model.MAX_KEY_WEIGHT
-import com.aicode.feature.settings.domain.model.ProviderKey
 import com.aicode.feature.settings.domain.model.ProviderType
 import com.aicode.feature.settings.domain.model.ProxyType
 import com.aicode.feature.settings.domain.model.sanitized
@@ -41,19 +38,6 @@ class AIProviderRepositoryImpl @Inject constructor(
         private fun decodeMap(raw: String): Map<String, String> =
             if (raw.isBlank()) emptyMap()
             else runCatching { json.decodeFromString<Map<String, String>>(raw) }.getOrDefault(emptyMap())
-
-        /** 解析多 Key 存储串：每行 `值|权重`；旧数据无 `|` 时权重取默认值。 */
-        private fun parseProviderKeys(raw: String): List<ProviderKey> =
-            raw.split("\n").mapNotNull { line ->
-                val trimmed = line.trim()
-                if (trimmed.isEmpty()) return@mapNotNull null
-                val sep = trimmed.lastIndexOf('|')
-                if (sep < 0) return@mapNotNull ProviderKey(trimmed)
-                val value = trimmed.substring(0, sep).trim()
-                if (value.isEmpty()) return@mapNotNull null
-                val weight = trimmed.substring(sep + 1).trim().toIntOrNull() ?: DEFAULT_KEY_WEIGHT
-                ProviderKey(value, weight.coerceIn(0, MAX_KEY_WEIGHT))
-            }
     }
 
     override fun getAllProviders(): Flow<List<AIProviderConfig>> {
@@ -113,6 +97,11 @@ class AIProviderRepositoryImpl @Inject constructor(
         aiProviderDao.setSelectedModel(id, model)
     }
 
+    override suspend fun setProviderApiKey(id: String, apiKey: String) {
+        FileLogger.i(TAG, "更新提供商 API Key id=$id")
+        aiProviderDao.setProviderApiKey(id, KeystoreCipher.encryptString(apiKey))
+    }
+
     override suspend fun updateModels(id: String, models: List<String>) {
         FileLogger.d(TAG, "更新模型列表 provider=$id 共 ${models.size} 个")
         aiProviderDao.setModels(id, models.joinToString("\n"))
@@ -131,13 +120,14 @@ class AIProviderRepositoryImpl @Inject constructor(
             type = try { ProviderType.valueOf(type) } catch (e: Exception) { ProviderType.OPENAI },
             apiKey = KeystoreCipher.decryptString(apiKey),
             multiKeyEnabled = multiKeyEnabled,
-            apiKeys = parseProviderKeys(KeystoreCipher.decryptString(apiKeys)),
+            apiKeys = decodeProviderKeys(KeystoreCipher.decryptString(apiKeys)),
             keyRotationStrategy = runCatching { KeyRotationStrategy.valueOf(keyRotationStrategy) }
                 .getOrDefault(KeyRotationStrategy.SEQUENTIAL),
             keyFailoverThreshold = keyFailoverThreshold,
             keyCooldownMinutes = keyCooldownMinutes,
             keySwitchStatusCodes = keySwitchStatusCodes
                 .split(",").mapNotNull { it.trim().toIntOrNull() }.distinct(),
+            maxConcurrentRequests = maxConcurrentRequests,
             baseUrl = baseUrl,
             defaultModel = defaultModel,
             models = modelList,
@@ -145,6 +135,7 @@ class AIProviderRepositoryImpl @Inject constructor(
             isEnabled = isEnabled,
             useFullUrl = useFullUrl,
             useResponseApi = useResponseApi,
+            useResponseWebSocket = useResponseWebSocket,
             anthropicCacheBreakpoints = anthropicCacheBreakpoints,
             openaiChatCacheKey = openaiChatCacheKey,
             dashboardScriptPath = dashboardScriptPath,
@@ -168,11 +159,12 @@ class AIProviderRepositoryImpl @Inject constructor(
             type = type.name,
             apiKey = KeystoreCipher.encryptString(apiKey),
             multiKeyEnabled = multiKeyEnabled,
-            apiKeys = KeystoreCipher.encryptString(apiKeys.joinToString("\n") { "${it.value}|${it.weight}" }),
+            apiKeys = KeystoreCipher.encryptString(encodeProviderKeys(apiKeys)),
             keyRotationStrategy = keyRotationStrategy.name,
             keyFailoverThreshold = keyFailoverThreshold,
             keyCooldownMinutes = keyCooldownMinutes,
             keySwitchStatusCodes = keySwitchStatusCodes.joinToString(","),
+            maxConcurrentRequests = maxConcurrentRequests,
             baseUrl = baseUrl,
             useFullUrl = useFullUrl,
             defaultModel = defaultModel,
@@ -180,6 +172,7 @@ class AIProviderRepositoryImpl @Inject constructor(
             selectedModel = selectedModel,
             isEnabled = isEnabled,
             useResponseApi = useResponseApi,
+            useResponseWebSocket = useResponseWebSocket,
             anthropicCacheBreakpoints = anthropicCacheBreakpoints,
             openaiChatCacheKey = openaiChatCacheKey,
             dashboardScriptPath = dashboardScriptPath,

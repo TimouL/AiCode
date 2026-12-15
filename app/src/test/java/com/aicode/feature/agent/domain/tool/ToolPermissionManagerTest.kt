@@ -1,6 +1,7 @@
 package com.aicode.feature.agent.domain.tool
 
 import com.aicode.feature.agent.domain.permission.PermissionChoice
+import com.aicode.feature.plugin.runtime.PluginObservationEvents
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -34,7 +35,7 @@ class ToolPermissionManagerTest {
 
     @Test
     fun twoSessionsPendSimultaneously_resolveByIdTargetsCorrectSession() = runBlocking {
-        val mgr = ToolPermissionManager()
+        val mgr = ToolPermissionManager(PluginObservationEvents { null })
 
         val d1 = async { mgr.awaitApproval(req("id1", "s1")) }
         val d2 = async { mgr.awaitApproval(req("id2", "s2")) }
@@ -65,7 +66,7 @@ class ToolPermissionManagerTest {
 
     @Test
     fun cancelledRequest_oldIdDoesNotApproveSameSessionReplacement() = runTest {
-        val mgr = ToolPermissionManager()
+        val mgr = ToolPermissionManager(PluginObservationEvents { null })
         val oldRequest = req("old-id", "s1")
         val old = async { mgr.awaitApproval(oldRequest) }
         runCurrent()
@@ -95,8 +96,58 @@ class ToolPermissionManagerTest {
     }
 
     @Test
+    fun pluginOriginRequestStaysOutOfChatPopup() = runTest {
+        val mgr = ToolPermissionManager(PluginObservationEvents { null })
+        val pluginRequest = req("plugin-id", "plugin:demo")
+            .copy(origin = PendingToolPermission.ORIGIN_PLUGIN)
+        val plugin = async { mgr.awaitApproval(pluginRequest) }
+        runCurrent()
+
+        // 插件请求不占聊天页弹窗与侧边栏指示，但仍可按会话查询
+        assertNull(mgr.pendingRequest.value)
+        assertTrue(mgr.awaitingSessionIds.value.isEmpty())
+        assertEquals("plugin-id", mgr.pendingForSession("plugin:demo")?.id)
+
+        val chatRequest = req("chat-id", "s1")
+        val chat = async { mgr.awaitApproval(chatRequest) }
+        runCurrent()
+        assertEquals("chat-id", mgr.pendingRequest.value?.id)
+        assertEquals(setOf("s1"), mgr.awaitingSessionIds.value)
+
+        mgr.resolve("plugin-id", PermissionChoice.ONCE)
+        assertEquals(PermissionChoice.ONCE, plugin.await())
+        assertEquals("chat-id", mgr.pendingRequest.value?.id)
+
+        mgr.resolve("chat-id", PermissionChoice.REJECT)
+        assertEquals(PermissionChoice.REJECT, chat.await())
+        assertNull(mgr.pendingRequest.value)
+        assertTrue(mgr.awaitingSessionIds.value.isEmpty())
+    }
+
+    @Test
+    fun proactivePluginPermissionIsVisibleButCannotBeRememberedOrPersistedAsChat() = runTest {
+        val mgr = ToolPermissionManager(PluginObservationEvents { null })
+        val request = req("explicit", "source|opaque").copy(
+            origin = PendingToolPermission.ORIGIN_PLUGIN_PERMISSION,
+            pluginId = "demo",
+            pluginName = "Demo"
+        )
+        val decision = async { mgr.awaitApproval(request) }
+        runCurrent()
+        assertEquals(request, mgr.pendingRequest.value)
+        assertEquals(setOf("source|opaque"), mgr.awaitingSessionIds.value)
+        assertNull(mgr.pendingChatForSession(request.sessionId))
+        mgr.resolve(request.id, PermissionChoice.ALWAYS)
+        runCurrent()
+        assertTrue(decision.isActive)
+        mgr.resolve(request.id, PermissionChoice.ONCE)
+        assertEquals(PermissionChoice.ONCE, decision.await())
+        assertNull(mgr.pendingRequest.value)
+    }
+
+    @Test
     fun resolveUnknownId_isNoop() = runBlocking {
-        val mgr = ToolPermissionManager()
+        val mgr = ToolPermissionManager(PluginObservationEvents { null })
         val d1 = async { mgr.awaitApproval(req("id1", "s1")) }
         withTimeout(1000) { while (mgr.pendingRequest.value == null) yield() }
 

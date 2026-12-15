@@ -2,10 +2,14 @@ package com.aicode.feature.agent.domain.permission
 
 import android.content.Context
 import com.aicode.R
+import com.aicode.feature.agent.domain.container.BackendExecutionContext
+import com.aicode.feature.agent.domain.container.ExecutionBackend
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
 import com.aicode.feature.agent.domain.model.AgentMode
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.domain.tool.ToolCapability
 import com.aicode.feature.settings.data.repository.ToolSafetySettingsRepository
+import com.aicode.feature.workspace.domain.model.Workspace
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -14,6 +18,7 @@ import io.mockk.mockk
 import io.mockk.runs
 import io.mockk.verify
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -373,6 +378,47 @@ class ToolPermissionPolicyEngineTest {
         assertTrue(denied("rm -rf ~/workspace/.."))
     }
 
+    @Test
+    fun boundRemoteWorkspaceRootAndWildcardDenied_subdirAllowed() = runTest {
+        val backend = mockk<ExecutionBackend>(relaxed = true) {
+            every { id } returns ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID
+            every { instanceId } returns "builtin:remote-ssh:test"
+        }
+        val workspace = Workspace(
+            name = "project",
+            path = "/data/project",
+            backendId = backend.id,
+            instanceId = backend.instanceId
+        )
+        withContext(BackendExecutionContext.bind(backend, workspace)) {
+            assertTrue(denied("rm -rf /data/project"))
+            assertTrue(denied("rm -rf /data/project/*"))
+            assertTrue(!denied("rm -rf /data/project/build"))
+            assertTrue(denied("rm -rf /etc"))
+        }
+    }
+
+    @Test
+    fun boundWorkspaceUnderProtectedParentDoesNotBypassSystemDirProtection() = runTest {
+        val backend = mockk<ExecutionBackend>(relaxed = true) {
+            every { id } returns ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID
+            every { instanceId } returns "builtin:remote-ssh:home"
+        }
+        val workspace = Workspace(
+            name = "project",
+            path = "/home/user/project",
+            backendId = backend.id,
+            instanceId = backend.instanceId
+        )
+        withContext(BackendExecutionContext.bind(backend, workspace)) {
+            assertTrue(denied("rm -rf /home/user/project"))
+            assertTrue(denied("rm -rf /home/user/project/*"))
+            // 父级是受保护系统目录时，不能用工作区身份给任意子树开豁免。
+            assertTrue(denied("rm -rf /home/user/project/build"))
+            assertTrue(denied("rm -rf /home/user"))
+        }
+    }
+
     // ── AUTO：无法静态判定的疑似破坏性命令保守拦截 ─────────────────
 
     @Test
@@ -395,6 +441,56 @@ class ToolPermissionPolicyEngineTest {
             ToolPermissionPolicyEngine.Verdict.ALLOW,
             e.evaluate(tool(ToolCapability.EXECUTE_COMMANDS), "Bash", bash("echo \$(date)"), AgentMode.AUTO).verdict
         )
+    }
+
+    @Test
+    fun devNullAndFdDupRedirects_notBlockedInAutoOrBuild() = runTest {
+        val e = engine()
+        listOf(
+            "ls -la 2>/dev/null",
+            "which python3 >/dev/null 2>&1",
+            "git status &>/dev/null",
+            "rm -f cache.tmp 2>/dev/null",
+            "find . -name '*.tmp' -delete 2>/dev/null",
+            "VER=\$(git rev-parse --short HEAD 2>/dev/null)",
+            "(./gradlew test 2>&1)",
+            "(ls -la >/dev/null)",
+            "grep -rn \"a > b\" \$(git ls-files)",
+            "echo \"\$(date)\" >/dev/null",
+            "echo \"\$(date)\" > result.txt",
+            "VER=\$(git rev-parse --short HEAD) && printf '%s\\n' \"\$VER\" > build/version.txt",
+            "grep -rn 'rm -rf' \$(git ls-files)",
+            "grep -rn -- '-delete' \$(git ls-files)"
+        ).forEach { cmd ->
+            val autoVerdict = e.evaluate(tool(ToolCapability.EXECUTE_COMMANDS), "Bash", bash(cmd), AgentMode.AUTO).verdict
+            assertEquals("AUTO 模式不应误拦截常见安全命令: $cmd", ToolPermissionPolicyEngine.Verdict.ALLOW, autoVerdict)
+        }
+
+        // BUILD 模式下白名单命令带 >/dev/null 或 2>&1 应直接走内置白名单自动放行
+        listOf(
+            "ls -la 2>/dev/null",
+            "which python3 >/dev/null 2>&1",
+            "git rev-parse --verify HEAD &>/dev/null",
+            "grep -rn foo src/ 2>&1"
+        ).forEach { cmd ->
+            val buildVerdict = e.evaluate(tool(ToolCapability.EXECUTE_COMMANDS), "Bash", bash(cmd), AgentMode.BUILD).verdict
+            assertEquals("BUILD 模式安全白名单命令带 /dev/null 或 2>&1 应自动放行: $cmd", ToolPermissionPolicyEngine.Verdict.ALLOW, buildVerdict)
+        }
+
+        // 真实包含未静态判定 + 不安全输出重定向时，AUTO 模式仍必须拦截
+        listOf(
+            "echo \"\$(cat x > /etc/passwd)\"",
+            "cat x > \$(echo /etc/passwd)",
+            "cat x >& /etc/passwd",
+            "echo \$(date) > ../outside.txt",
+            "echo \$(date) > \$OUTPUT_FILE",
+            "find . -type f -name '*.tmp' -delete \$(git rev-parse --show-toplevel)",
+            "rm -rf \$(echo /etc) >/dev/null",
+            "(rm -rf /etc)"
+        ).forEach { cmd ->
+            val autoVerdict = e.evaluate(tool(ToolCapability.EXECUTE_COMMANDS), "Bash", bash(cmd), AgentMode.AUTO).verdict
+            assertEquals("AUTO 模式真实高危命令仍必须拦截: $cmd", ToolPermissionPolicyEngine.Verdict.DENY, autoVerdict)
+        }
     }
 
     @Test
@@ -556,6 +652,42 @@ class ToolPermissionPolicyEngineTest {
         assertTrue(r.rememberablePatterns.isEmpty())
         assertEquals("resource:${R.string.tool_command_unanalyzable_reason}", r.rememberDisabledReason)
         assertEquals(listOf("命令替换 \$(...)"), formatArgs)
+    }
+
+    @Test
+    fun explicitProjectEvaluation_readsCapturedProjectInsteadOfCurrentProject() = runTest {
+        val repo = mockk<PermissionRulesRepository>(relaxed = true)
+        val project = mockk<PermissionRulesRepository.ProjectContext>()
+        every { repo.captureProject("/project-a") } returns project
+        coEvery { repo.loadEffectiveForProject(project) } returns listOf(
+            PermissionRule("writeFile", "*", PermissionDecision.DENY),
+            PermissionRule("Bash", "git pull")
+        )
+        coEvery { repo.loadEffectiveForCurrentProject() } returns listOf(PermissionRule("writeFile", "*"))
+        val e = ToolPermissionPolicyEngine(repo, mockk(relaxed = true), appContext())
+        val captured = e.captureProject("/project-a")
+
+        val write = e.evaluate(tool(ToolCapability.WRITE_WORKSPACE), "writeFile", emptyMap(), AgentMode.BUILD, captured)
+        val shell = e.evaluate(tool(ToolCapability.EXECUTE_COMMANDS), "Bash", bash("git pull"), AgentMode.BUILD, captured)
+
+        assertEquals(ToolPermissionPolicyEngine.Verdict.DENY, write.verdict)
+        assertEquals(ToolPermissionPolicyEngine.Verdict.ALLOW, shell.verdict)
+        coVerify(exactly = 2) { repo.loadEffectiveForProject(project) }
+        coVerify(exactly = 0) { repo.loadEffectiveForCurrentProject() }
+    }
+
+    @Test
+    fun explicitProjectRemember_dedupesAndWritesOnlyCapturedProject() = runTest {
+        val repo = mockk<PermissionRulesRepository>(relaxed = true)
+        val project = mockk<PermissionRulesRepository.ProjectContext>()
+        val e = ToolPermissionPolicyEngine(repo, mockk(relaxed = true), appContext())
+
+        e.remember("Bash", listOf("git pull", "git pull", "ls"), project)
+
+        coVerify(exactly = 2) { repo.addToProject(project, any()) }
+        coVerify { repo.addToProject(project, PermissionRule("Bash", "git pull", PermissionDecision.ALLOW)) }
+        coVerify { repo.addToProject(project, PermissionRule("Bash", "ls", PermissionDecision.ALLOW)) }
+        coVerify(exactly = 0) { repo.add(any(), any()) }
     }
 
     // ── remember：去重后逐条落库 ────────────────────────────────────

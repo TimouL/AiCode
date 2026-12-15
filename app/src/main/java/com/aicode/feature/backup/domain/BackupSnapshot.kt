@@ -145,6 +145,7 @@ data class ProviderDto(
     val isEnabled: Boolean = true,
     val useFullUrl: Boolean = false,
     val useResponseApi: Boolean = false,
+    val useResponseWebSocket: Boolean? = null,
     /** 提供商级缓存开关；null 表示旧备份无此字段，导入时回退默认值。 */
     val anthropicCacheBreakpoints: Boolean? = null,
     val openaiChatCacheKey: Boolean? = null,
@@ -165,7 +166,9 @@ data class ProviderDto(
     /** 自定义面板 (DIY) 脚本参数（JSON 编码）；null 表示旧备份无此字段，导入时回退为空。 */
     val scriptParams: String? = null,
     /** 多 Key 自动切换状态码（逗号分隔）；null 表示旧备份无此字段，导入时回退空串（即默认码表）。 */
-    val keySwitchStatusCodes: String? = null
+    val keySwitchStatusCodes: String? = null,
+    /** 最大并发请求数；null 表示旧备份无此字段，导入时回退为 0（不限）。 */
+    val maxConcurrentRequests: Int? = null
 )
 
 @Serializable
@@ -203,12 +206,17 @@ data class ChatSessionDto(
     val mode: String = "BUILD",
     val modeBeforePlan: String? = null,
     val reasoningEffort: String = "MEDIUM",
+    val fastMode: Boolean = false,
     val providerId: String? = null,
     val model: String? = null,
     val isPinned: Boolean = false,
     /** 子代理会话的父会话 id；丢了它恢复后子会话会变成一堆根会话。 */
     val parentId: String? = null,
-    val subagentType: String? = null
+    val subagentType: String? = null,
+    val workflowId: String? = null,
+    val workflowState: String? = null,
+    val backendInstanceId: String? = null,
+    val workspaceId: String? = null
 )
 
 @Serializable
@@ -232,7 +240,9 @@ data class AgentMessageDto(
     /** Anthropic thinking / redacted_thinking 内容块的原样快照（JSON 数组文本）。 */
     val thinkingBlocksJson: String? = null,
     val isContextExcluded: Boolean = false,
-    val compactedBySummaryId: String? = null
+    val compactedBySummaryId: String? = null,
+    val ttfbMillis: Int? = null,
+    val generationWindowMillis: Int? = null
 )
 
 @Serializable

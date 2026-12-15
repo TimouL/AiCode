@@ -52,6 +52,13 @@ class WorkspaceDeletionLogicTest {
         val singleAvailableList = listOf(demoWs, offlineExternal)
         assertFalse(WorkspaceRepository.canDeleteWorkspace(demoWs, singleAvailableList))
         assertTrue(WorkspaceRepository.canDeleteWorkspace(offlineExternal, singleAvailableList))
+
+        // 后端标记 canDelete = false 的工作区不可删除；同实例同名不同 id 的工作区按 ref 区分
+        val lockedPluginWs = Workspace(name = "same", path = "/p/1", id = "id-1", canDelete = false)
+        val normalPluginWs = Workspace(name = "same", path = "/p/2", id = "id-2", canDelete = true)
+        val pluginList = listOf(lockedPluginWs, normalPluginWs)
+        assertFalse(WorkspaceRepository.canDeleteWorkspace(lockedPluginWs, pluginList))
+        assertTrue(WorkspaceRepository.canDeleteWorkspace(normalPluginWs, pluginList))
     }
 
     @Test

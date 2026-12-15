@@ -17,9 +17,11 @@ import com.aicode.feature.agent.data.local.database.AgentDatabase
 import dagger.hilt.android.qualifiers.ApplicationContext
 import com.aicode.feature.agent.data.remote.anthropic.AnthropicApi
 import com.aicode.feature.agent.data.remote.gemini.GeminiApi
+import com.aicode.feature.agent.data.remote.openai.ChatCompletionRequestConverterFactory
 import com.aicode.feature.agent.data.remote.openai.OpenAIApi
 import com.aicode.feature.agent.domain.container.CommandEngine
 import com.aicode.feature.agent.domain.container.DelegatingCommandEngine
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
 import com.aicode.feature.agent.domain.container.LinuxContainerEngine
 import com.aicode.feature.agent.domain.container.RemoteSshConnection
 import com.aicode.feature.agent.domain.container.RemoteSshEngine
@@ -27,8 +29,6 @@ import com.aicode.feature.agent.domain.container.SharedPrefsSshHostKeyStore
 import com.aicode.feature.agent.domain.container.SharedPrefsSshLoginKeyStore
 import com.aicode.feature.agent.domain.container.SshHostKeyStore
 import com.aicode.feature.agent.domain.container.SshLoginKeyStore
-import com.aicode.feature.settings.data.repository.ExecutionMode
-import com.aicode.feature.settings.data.repository.ExecutionModeHolder
 import com.aicode.feature.agent.domain.tool.file.ReadFileTool
 import com.aicode.feature.agent.domain.tool.file.SendFileTool
 import com.aicode.feature.agent.domain.tool.file.GenerateImageTool
@@ -47,6 +47,7 @@ import com.aicode.feature.agent.domain.tool.subagent.TaskTool
 import com.aicode.feature.agent.domain.tool.subagent.MessageParentTool
 import com.aicode.feature.agent.domain.subagent.SubAgentEventBus
 import com.aicode.feature.agent.domain.prompt.SystemPromptProvider
+import com.aicode.feature.agent.domain.provider.ProviderInstanceFactory
 import com.aicode.feature.agent.domain.workflow.AgentWorkflow
 import com.aicode.feature.agent.domain.tool.ToolPermissionManager
 import com.aicode.feature.agent.domain.permission.ToolPermissionPolicyEngine
@@ -61,6 +62,8 @@ import com.aicode.feature.workspace.domain.FileAccessProvider
 import com.aicode.feature.workspace.domain.DelegatingFileAccess
 import com.aicode.feature.workspace.domain.LocalFileAccess
 import com.aicode.feature.workspace.domain.RemoteSftpFileAccess
+import com.aicode.feature.workspace.domain.RemoteAgentConfigCache
+import com.google.gson.Gson
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -99,8 +102,6 @@ import com.aicode.feature.agent.domain.workflow.ContextCompactor
 import com.aicode.feature.agent.domain.workflow.StatefulAgentWorkflow
 import com.aicode.feature.settings.data.repository.CompactionModelSettingsRepository
 import com.aicode.feature.settings.data.repository.DefaultModelSettingsRepository
-import com.aicode.feature.settings.data.repository.GeneralSettingsRepository
-import com.aicode.feature.settings.data.repository.ProviderKeyRotator
 import com.aicode.feature.settings.data.repository.TitleModelSettingsRepository
 import com.aicode.feature.workspace.data.local.dao.RemoteConnectionDao
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
@@ -170,7 +171,10 @@ object AgentModule {
 
     @Provides
     @Singleton
-    fun provideOkHttpClient(@ApplicationContext context: Context): OkHttpClient {
+    fun provideOkHttpClient(
+        @ApplicationContext context: Context,
+        pluginHttpHookInterceptor: dagger.Lazy<com.aicode.feature.plugin.runtime.PluginHttpHookInterceptor>
+    ): OkHttpClient {
         // 统一 UA 为 aicode/<版本> (Android)；请求已带显式 UA（如用户自定义头）时不覆盖。
         // 版本号走 PackageManager（项目未开启 BuildConfig），dev 构建为 1.x.y-dev.N+hash 天然可溯源。
         val userAgent = runCatching {
@@ -262,17 +266,32 @@ object AgentModule {
                 }
                 chain.proceed(finalRequest)
             }
+            .addInterceptor { chain -> pluginHttpHookInterceptor.get().intercept(chain) }
             .build()
     }
 
     @Provides
     @Singleton
+    @Named("OpenAIResponsesWebSocket")
+    fun provideOpenAIResponsesWebSocketClient(client: OkHttpClient): OkHttpClient =
+        client.newBuilder()
+            .proxyAuthenticator(com.aicode.core.net.AppProxy.okHttpAuthenticator)
+            .build()
+
+    @Provides
+    @Singleton
     @Named("OpenAI")
-    fun provideOpenAIRetrofit(client: OkHttpClient): Retrofit {
+    fun provideOpenAIRetrofit(
+        client: OkHttpClient,
+        @ApplicationContext context: Context
+    ): Retrofit {
+        // 两个工厂共用同一默认 Gson，保证 Chat Completions 的 JSON 线格式与原先完全一致。
+        val gson = Gson()
         return Retrofit.Builder()
             .baseUrl("https://api.openai.com/")
             .client(client)
-            .addConverterFactory(GsonConverterFactory.create())
+            .addConverterFactory(ChatCompletionRequestConverterFactory.create(gson, context))
+            .addConverterFactory(GsonConverterFactory.create(gson))
             .build()
     }
 
@@ -331,17 +350,18 @@ object AgentModule {
     @Provides
     @Singleton
     fun provideDelegatingTerminalSessionProvider(
-        modeHolder: ExecutionModeHolder,
-        local: TerminalSessionManager,
-        remote: RemoteTerminalSessionManager
-    ): DelegatingTerminalSessionProvider = DelegatingTerminalSessionProvider(modeHolder, local, remote)
+        executionBackendRegistry: ExecutionBackendRegistry,
+        local: TerminalSessionManager
+    ): DelegatingTerminalSessionProvider =
+        DelegatingTerminalSessionProvider(executionBackendRegistry, local)
 
     @Provides
     @Singleton
     fun provideRemoteSftpFileAccess(
         connection: RemoteSshConnection,
-        workspaceRepository: WorkspaceRepository
-    ): RemoteSftpFileAccess = RemoteSftpFileAccess(connection, workspaceRepository)
+        workspaceRepository: WorkspaceRepository,
+        agentConfigCache: RemoteAgentConfigCache
+    ): RemoteSftpFileAccess = RemoteSftpFileAccess(connection, workspaceRepository, agentConfigCache)
 
     @Provides
     @Singleton
@@ -414,9 +434,7 @@ object AgentModule {
     fun provideAgentWorkflow(
         toolRegistry: ToolRegistry,
         aiProviderRepository: AIProviderRepository,
-        openAIApi: OpenAIApi,
-        anthropicApi: AnthropicApi,
-        geminiApi: GeminiApi,
+        providerInstanceFactory: ProviderInstanceFactory,
         promptProvider: SystemPromptProvider,
         permissionManager: ToolPermissionManager,
         policyEngine: ToolPermissionPolicyEngine,
@@ -427,23 +445,21 @@ object AgentModule {
         compactionModelSettingsRepository: CompactionModelSettingsRepository,
         titleModelSettingsRepository: TitleModelSettingsRepository,
         defaultModelSettingsRepository: DefaultModelSettingsRepository,
-        generalSettingsRepository: GeneralSettingsRepository,
         sessionUseCase: SessionUseCase,
         messagePersistenceUseCase: MessagePersistenceUseCase,
         checkpointManager: CheckpointManager,
         llmCallRecordDao: LlmCallRecordDao,
-        keyRotator: ProviderKeyRotator,
         agentNotificationCenter: AgentNotificationCenter,
         eventInjector: AgentEventInjector,
         fileAccess: FileAccessProvider,
+        pluginHookDispatcher: com.aicode.feature.plugin.runtime.PluginHookDispatcher,
+        pluginObservations: com.aicode.feature.plugin.runtime.PluginObservationEvents,
         @ApplicationContext context: Context
     ): AgentWorkflow {
         return StatefulAgentWorkflow(
             toolRegistry,
             aiProviderRepository,
-            openAIApi,
-            anthropicApi,
-            geminiApi,
+            providerInstanceFactory,
             promptProvider,
             permissionManager,
             policyEngine,
@@ -454,15 +470,15 @@ object AgentModule {
             compactionModelSettingsRepository,
             titleModelSettingsRepository,
             defaultModelSettingsRepository,
-            generalSettingsRepository,
             sessionUseCase,
             messagePersistenceUseCase,
             checkpointManager,
             llmCallRecordDao,
-            keyRotator,
             agentNotificationCenter,
             eventInjector,
             fileAccess,
+            pluginHookDispatcher,
+            pluginObservations,
             context
         )
     }

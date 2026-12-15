@@ -1,7 +1,19 @@
 package com.aicode.feature.git.domain
 
+import com.aicode.feature.agent.domain.container.BackendCapabilities
+import com.aicode.feature.agent.domain.container.BuiltinLocalProotBackend
+import com.aicode.feature.agent.domain.container.BuiltinRemoteSshBackend
 import com.aicode.feature.agent.domain.container.CommandEngine
 import com.aicode.feature.agent.domain.container.CommandResult
+import com.aicode.feature.agent.domain.container.ExecutionBackend
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
+import com.aicode.feature.agent.domain.container.LinuxContainerEngine
+import com.aicode.feature.agent.domain.container.RemoteSshConnection
+import com.aicode.feature.agent.domain.container.RemoteSshEngine
+import com.aicode.feature.terminal.domain.RemoteTerminalSessionManager
+import com.aicode.feature.terminal.domain.TerminalSessionManager
+import com.aicode.feature.workspace.domain.LocalFileAccess
+import com.aicode.feature.workspace.domain.RemoteSftpFileAccess
 import com.aicode.feature.git.domain.model.GitBranch
 import com.aicode.feature.git.domain.model.GitCommit
 import com.aicode.feature.git.domain.model.GitFileChange
@@ -9,7 +21,11 @@ import com.aicode.feature.git.domain.model.GitGraphRef
 import com.aicode.feature.git.domain.model.GitStatus
 import com.aicode.feature.git.domain.model.GitTag
 import com.aicode.feature.git.domain.model.GraphCommit
+import com.aicode.feature.settings.data.repository.ExecutionMode
+import com.aicode.feature.settings.data.repository.ExecutionModeHolder
+import com.aicode.feature.terminal.domain.TerminalSessionProvider
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
+import com.aicode.feature.workspace.domain.FileAccessProvider
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
@@ -41,7 +57,51 @@ class GitRepositoryTest {
         }
         val workspace = mockk<WorkspaceRepository>()
         every { workspace.currentPath() } returns workPath
-        return GitRepository(engine, workspace)
+        return GitRepository(engine, workspace, ExecutionModeHolder())
+    }
+
+    @Test
+    fun discoverRepos_remoteMode_doesNotScanLocalFileSystem() = runTest {
+        val engine = mockk<CommandEngine>()
+        val workspace = mockk<WorkspaceRepository>()
+        every { workspace.currentPath() } returns workPath
+        coEvery { engine.runCommandSyncUnbounded(any(), any(), any()) } returns CommandResult("true", 0)
+        val mode = ExecutionModeHolder().apply { setMode(ExecutionMode.REMOTE_SSH) }
+        val repo = GitRepository(engine, workspace, mode)
+
+        assertEquals(listOf(workPath), repo.discoverRepos())
+        assertTrue(repo.listSubdirectories().isEmpty())
+    }
+
+    @Test
+    fun discoverRepos_remotePluginBackend_doesNotScanLocalFileSystem() = runTest {
+        val engine = mockk<CommandEngine>()
+        val workspace = mockk<WorkspaceRepository>()
+        every { workspace.currentPath() } returns workPath
+        coEvery { engine.runCommandSyncUnbounded(any(), any(), any()) } returns CommandResult("true", 0)
+
+        val localBackend = BuiltinLocalProotBackend(mockk<LinuxContainerEngine>(relaxed = true), mockk<LocalFileAccess>(relaxed = true), mockk<TerminalSessionManager>(relaxed = true))
+        val remoteBackend = BuiltinRemoteSshBackend(mockk<RemoteSshEngine>(relaxed = true), mockk<RemoteSftpFileAccess>(relaxed = true), mockk<RemoteTerminalSessionManager>(relaxed = true), mockk<RemoteSshConnection>(relaxed = true))
+        val registry = ExecutionBackendRegistry(localBackend, remoteBackend)
+        val pluginBackend = object : ExecutionBackend {
+            override val id: String = "demo.cloud:sandbox"
+            override val displayName: String = "Cloud Sandbox"
+            override val capabilities: BackendCapabilities = BackendCapabilities(isRemoteEnvironment = true)
+            override fun environmentDescription(): String = displayName
+            override fun environmentCacheKey(): String = id
+            override fun workspaceRootDisplay(workspacePath: String): String = workspacePath
+            override fun projectConfigKey(workspacePath: String): String = workspacePath
+            override val commandEngine: CommandEngine = engine
+            override val fileAccess: FileAccessProvider = mockk(relaxed = true)
+            override val terminalSessionProvider: TerminalSessionProvider? = null
+        }
+        registry.register(pluginBackend)
+        registry.setActiveBackend(pluginBackend.id)
+
+        val repo = GitRepository(engine, workspace, ExecutionModeHolder(registry))
+
+        assertEquals(listOf(workPath), repo.discoverRepos())
+        assertTrue(repo.listSubdirectories().isEmpty())
     }
 
     // ── status()：porcelain v1 -b 解析 ───────────────────────────
@@ -335,6 +395,28 @@ class GitRepositoryTest {
     }
 
     @Test
+    fun graph_usesTopoOrderForMergeLaneLayout() = runTest {
+        val engine = mockk<CommandEngine>()
+        val workspace = mockk<WorkspaceRepository>()
+        val command = slot<String>()
+        val log =
+            "m1m1m1\u001fm1m1m1\u001fAlice\u001f2 days ago\u001fmerge\u001fp1p1p1 q1q1q1\u001f\n" +
+                "c1c1c1\u001fc1c1c1\u001fBob\u001f3 days ago\u001fside branch\u001fp1p1p1\u001f\n" +
+                "p1p1p1\u001fp1p1p1\u001fCarol\u001f4 days ago\u001fmain parent\u001fr0r0r0\u001f\n" +
+                "q1q1q1\u001fq1q1q1\u001fDan\u001f5 days ago\u001fmerged parent\u001fr0r0r0\u001f\n" +
+                "r0r0r0\u001fr0r0r0\u001fEve\u001f6 days ago\u001froot\u001f"
+        every { workspace.currentPath() } returns workPath
+        coEvery { engine.runCommandSyncUnbounded(capture(command), any(), any()) } returns CommandResult(log, 0)
+
+        val graph = GitRepository(engine, workspace, ExecutionModeHolder()).graph(limit = 100)
+
+        assertTrue(command.captured.contains("--topo-order"))
+        assertEquals(listOf("m1m1m1", "c1c1c1", "p1p1p1", "q1q1q1", "r0r0r0"), graph.commits.map { it.hash })
+        assertEquals(mapOf("m1m1m1" to 0, "c1c1c1" to 2, "p1p1p1" to 0, "q1q1q1" to 1, "r0r0r0" to 0), graph.lanes)
+        assertTrue(graph.edges.any { it.fromLane == 2 && it.toLane == 0 })
+    }
+
+    @Test
     fun graphAppend_mergesExistingAndDedupes() = runTest {
         val existing = listOf(
             GraphCommit("aaaa1111", "aaaa1111", "Alice", "d", "newer", parents = listOf("bbbb2222"))
@@ -395,7 +477,7 @@ class GitRepositoryTest {
         every { workspace.currentPath() } returns workPath
         val slot = slot<String>()
         coEvery { engine.runCommandSyncUnbounded(capture(slot), any(), any()) } returns CommandResult("", 0)
-        val repo = GitRepository(engine, workspace)
+        val repo = GitRepository(engine, workspace, ExecutionModeHolder())
 
         repo.commit("fix: 表格 | 分号; 括号(1)")
         // '|' 是 shell 管道符，整条消息必须单引号包裹传递
@@ -409,7 +491,7 @@ class GitRepositoryTest {
         every { workspace.currentPath() } returns workPath
         val slot = slot<String>()
         coEvery { engine.runCommandSyncUnbounded(capture(slot), any(), any()) } returns CommandResult("", 0)
-        val repo = GitRepository(engine, workspace)
+        val repo = GitRepository(engine, workspace, ExecutionModeHolder())
 
         repo.commit("it's fixed")
         // 内嵌单引号关闭-转义-重开：it'\''s fixed

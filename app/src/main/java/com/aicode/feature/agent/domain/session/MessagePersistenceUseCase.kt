@@ -9,6 +9,7 @@ import com.aicode.feature.agent.domain.model.CONTEXT_SUMMARY_LEGACY_PREFIX
 import com.aicode.feature.agent.domain.tool.ToolCall
 import com.aicode.feature.agent.presentation.AgentAttachment
 import com.aicode.feature.agent.presentation.MessageRole
+import com.aicode.feature.plugin.runtime.PluginObservationEvents
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
@@ -21,7 +22,8 @@ import javax.inject.Singleton
 @Singleton
 class MessagePersistenceUseCase @Inject constructor(
     private val agentMessageDao: AgentMessageDao,
-    private val agentDatabase: AgentDatabase
+    private val agentDatabase: AgentDatabase,
+    private val pluginObservations: PluginObservationEvents
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -48,23 +50,25 @@ class MessagePersistenceUseCase @Inject constructor(
 
     /** 内嵌图片 base64 的 LRU 缓存：key = path:size:lastModified，避免工具循环中
      *  每轮 LLM 调用都重读文件 + base64 编码。带条目与总字节双重上限。 */
-    private val imageBase64Cache = object : LinkedHashMap<String, String>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
+    private class CachedImage(val mimeType: String, val base64: String)
+
+    private val imageBase64Cache = object : LinkedHashMap<String, CachedImage>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedImage>?): Boolean =
             size > MAX_IMAGE_CACHE_ENTRIES
     }
     private var imageCacheBytes = 0L
 
-    private fun cachedImageBase64(key: String): String? = synchronized(imageBase64Cache) { imageBase64Cache[key] }
+    private fun cachedImageBase64(key: String): CachedImage? = synchronized(imageBase64Cache) { imageBase64Cache[key] }
 
-    private fun cacheImageBase64(key: String, value: String) {
+    private fun cacheImageBase64(key: String, value: CachedImage) {
         synchronized(imageBase64Cache) {
             val old = imageBase64Cache.put(key, value)
-            imageCacheBytes += value.length - (old?.length ?: 0)
+            imageCacheBytes += value.base64.length - (old?.base64?.length ?: 0)
             while (imageCacheBytes > MAX_IMAGE_CACHE_BYTES && imageBase64Cache.isNotEmpty()) {
                 val it = imageBase64Cache.entries.iterator()
                 val eldest = it.next()
                 it.remove()
-                imageCacheBytes -= eldest.value.length
+                imageCacheBytes -= eldest.value.base64.length
             }
         }
     }
@@ -98,9 +102,12 @@ class MessagePersistenceUseCase @Inject constructor(
         inputTokens: Int = 0,
         outputTokens: Int = 0,
         cachedInputTokens: Int = 0,
+        ttfbMillis: Int? = null,
+        generationWindowMillis: Int? = null,
         isCompacted: Boolean = false,
         isContextExcluded: Boolean = false
     ) {
+        val workspaceRef = pluginObservations.captureWorkspaceRef()
         agentMessageDao.insert(
             AgentMessageEntity(
                 id = id,
@@ -120,10 +127,13 @@ class MessagePersistenceUseCase @Inject constructor(
                 inputTokens = inputTokens,
                 outputTokens = outputTokens,
                 cachedInputTokens = cachedInputTokens,
+                ttfbMillis = ttfbMillis,
+                generationWindowMillis = generationWindowMillis,
                 isCompacted = isCompacted,
                 isContextExcluded = isContextExcluded
             )
         )
+        if (workspaceRef != null) pluginObservations.messagesChanged(sessionId, workspaceRef)
     }
 
     fun invalidateHistory(sessionId: String) {
@@ -140,6 +150,13 @@ class MessagePersistenceUseCase @Inject constructor(
 
     suspend fun updateContent(messageId: String, newContent: String) {
         agentMessageDao.updateMessageContent(messageId, sanitizeContent(newContent))
+    }
+
+    /** 清掉指定消息的 thinking 快照（签名校验失败后的降级恢复），并让历史缓存失效。 */
+    suspend fun clearThinkingSnapshots(sessionId: String, ids: List<String>) {
+        if (ids.isEmpty()) return
+        agentMessageDao.clearThinkingSnapshots(ids)
+        invalidateHistory(sessionId)
     }
 
     companion object {
@@ -366,17 +383,18 @@ class MessagePersistenceUseCase @Inject constructor(
         val key = "$localPath:${file.length()}:${file.lastModified()}"
         cachedImageBase64(key)?.let { cached ->
             return com.aicode.feature.agent.domain.model.AgentImage(
-                mimeType = mimeType.ifBlank { "image/jpeg" },
-                base64Data = cached,
+                mimeType = cached.mimeType,
+                base64Data = cached.base64,
                 path = containerPath
             )
         }
         return try {
-            val bytes = file.readBytes()
-            val base64 = java.util.Base64.getEncoder().encodeToString(bytes)
-            cacheImageBase64(key, base64)
+            val (mime, base64) = com.aicode.core.util.ImageDownscaler.downscaleFileToBase64(
+                file, mimeType.ifBlank { "image/jpeg" }
+            ) ?: return null
+            cacheImageBase64(key, CachedImage(mime, base64))
             com.aicode.feature.agent.domain.model.AgentImage(
-                mimeType = mimeType.ifBlank { "image/jpeg" },
+                mimeType = mime,
                 base64Data = base64,
                 path = containerPath
             )

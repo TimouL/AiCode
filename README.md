@@ -12,6 +12,51 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License GPL-3.0" /></a>
   <img src="https://img.shields.io/badge/Platform-Android-green.svg" alt="Android Platform" />
   <a href="https://github.com/jieapi/aicode/releases"><img src="https://img.shields.io/github/v/release/jieapi/aicode?display_name=tag&include_prereleases" alt="Latest Release" /></a>
+  <a href="https://ifdian.net/a/jieapi"><img src="https://img.shields.io/badge/Sponsor-%E7%88%B1%E5%8F%91%E7%94%B5-946ce6.svg" alt="爱发电赞助" /></a>
+</p>
+
+---
+
+## ⚠️ 醒醒：AiCode 是免费的，别给人送钱
+
+**这软件开源、免费、功能全开，一分钱不收。没有会员，没有天卡，没有激活码，也不会哪天突然改成收费。**
+
+**发现有倒卖的可以提交** [Issues](https://github.com/jieapi/aicode/issues)。
+
+
+<p align="center">
+  <table>
+    <tr>
+      <td align="center"><img src="docs/notice/seller-profile.jpg" alt="售卖者 QQ 资料" width="220"/></td>
+      <td align="center"><img src="docs/notice/apk-info.jpg" alt="二次打包的套壳安装包信息" width="220"/></td>
+    </tr>
+    <tr>
+      <td align="center">售卖者 QQ 资料</td>
+      <td align="center">套壳安装包</td>
+    </tr>
+    <tr>
+      <td align="center"><img src="docs/notice/group-info.jpg" alt="用于分发与售卖的 QQ 群" width="220"/></td>
+      <td align="center"><img src="docs/notice/price-list.jpg" alt="按天卡、月卡、年卡、永久卡售卖的价目表" width="220"/></td>
+    </tr>
+    <tr>
+      <td align="center">就在这种群里按天卖</td>
+      <td align="center">天卡 / 年卡 / 永久卡，卖的别人开源项目</td>
+    </tr>
+    <tr>
+      <td align="center"><img src="docs/notice/app-shot-1.jpg" alt="套壳 App 运行截图一" width="220"/></td>
+      <td align="center"><img src="docs/notice/app-shot-2.jpg" alt="套壳 App 运行截图二" width="220"/></td>
+    </tr>
+    <tr>
+      <td align="center">套壳 App · 跑起来就是 AiCode</td>
+      <td align="center">APP截图</td>
+    </tr>
+  </table>
+</p>
+
+---
+
+<p align="center">
+  <a href="https://trendshift.io/repositories/193355?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-193355" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/193355" alt="jieapi%2FAiCode | Trendshift" width="250" height="55"/></a>
 </p>
 
 <p align="center">
@@ -48,7 +93,6 @@ AiCode 是运行在 Android 上的通用 AI Coding Agent，把一套完整的 Li
 | 图标 | 描述 |
 |------|------|
 | <img src="https://www.rainyun.com/favicon.ico" width="24" alt="RainYun" /> | **[雨云](https://www.rainyun.com/logins_)** — 本项目服务器赞助商，国产云服务商，主营云服务器与游戏云（Minecraft 等预装服务端一键开服），兼有裸金属物理机与对象存储，新用户优惠 |
-| <img src="https://ai.onyxaxis.org/api/site/logo" width="24" alt="Axis AI" /> | **[Axis AI](https://ai.onyxaxis.org/register?invite=FOAICODE)** — 汇聚前沿大模型能力的免费公益 AI 平台，使用邀请码 `FOAICODE` 注册可享 7 天 Go 权益 |
 
 ## 广告
 
@@ -67,6 +111,7 @@ AiCode 是运行在 Android 上的通用 AI Coding Agent，把一套完整的 Li
 - **检查点与撤销** — Agent 改代码前自动记录文件快照，对话中可一键回滚代码、对话或两者
 - **技能与自动记忆** — 支持全局/项目级技能（Skills）与长期记忆，AI 可跨会话复用经验与项目约定
 - **MCP 协议** — 支持连接本地（stdio）与远程（HTTP）MCP 服务器，动态扩展 AI 工具能力
+- **插件系统（预览）** — 从本地 `.zip` 或内置插件商店安装插件，一次带来技能、子代理、AI 工具、MCP 服务器、OpenAI 兼容供应商、设置页与侧栏页面、运行 hooks 等能力，统一启停与卸载；插件逻辑在容器子进程中运行，不进入 App 主进程。提供 TypeScript SDK 与模板，可自行开发（详见[插件文档](https://aicode.murk.top/guide/plugins)）
 - **工具授权与自定义提示词** — 逐工具配置授权规则，系统提示词支持用户覆盖且 App 升级不丢失
 
 ### 模型与供应商
@@ -102,9 +147,9 @@ AiCode 是运行在 Android 上的通用 AI Coding Agent，把一套完整的 Li
 | 更新记录 | [Releases](https://github.com/jieapi/aicode/releases)（历史版本与更新说明） |
 | 使用指南 | [在线文档](https://aicode.murk.top)：快速上手、使用手册与进阶教程（与 App 内置文档同源） |
 
-## Star
+## 支持与赞助
 
-如果 AiCode 对你有帮助，欢迎 [Star](https://github.com/jieapi/aicode) 支持，让更多开发者看到这个项目。
+如果 AiCode 对你有帮助，欢迎 [Star](https://github.com/jieapi/aicode) 支持，让更多开发者看到这个项目；也可以通过 **[爱发电](https://ifdian.net/a/jieapi)** 赞助项目持续维护。
 
 ## Star History
 

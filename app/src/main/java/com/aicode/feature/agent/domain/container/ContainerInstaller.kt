@@ -287,6 +287,14 @@ class ContainerInstaller @Inject constructor(
     val aicodeDir: File
         get() = File(context.filesDir, "aicode")
 
+    /** 把 [aicodeDir] 下的宿主文件映射为容器内路径；`.aicode` 绑定到 `/root/.aicode`。 */
+    fun containerPathFor(file: File): String {
+        val root = aicodeDir.canonicalFile
+        val relative = runCatching { file.canonicalFile.relativeTo(root) }.getOrNull()
+            ?: return file.absolutePath
+        return "/root/.aicode/" + relative.invariantSeparatorsPath
+    }
+
     /**
      * proot 全套所在目录：APK 内 `lib/<abi>/lib*.so` 由安装器解压到此（见 build.gradle.kts 的
      * jniLibs sourceSet 与 useLegacyPackaging）。**不能改回 filesDir**——它是 App 目录里唯一
@@ -295,7 +303,7 @@ class ContainerInstaller @Inject constructor(
     private val nativeLibDir: File
         get() = File(context.applicationInfo.nativeLibraryDir)
 
-    /** PRoot 可执行文件（Termux 构建，含 statx，动态链接 libtalloc/libandroid-shmem） */
+    /** PRoot 可执行文件（仅依赖系统库 libc/libdl/liblog/libandroid） */
     val prootBin: File
         get() = File(nativeLibDir, "libproot.so")
 
@@ -305,9 +313,9 @@ class ContainerInstaller @Inject constructor(
     val prootLoader32: File
         get() = File(nativeLibDir, "libproot-loader32.so")
 
-    /** proot 的动态依赖库目录（libtalloc.so / libandroid-shmem.so），由 LD_LIBRARY_PATH 指向。 */
-    val prootLibDir: File
-        get() = nativeLibDir
+    /** tawcroot 可执行文件（实验性 systrap 运行时，静态非 PIE，无外部动态库依赖）。 */
+    val tawcrootBin: File
+        get() = File(nativeLibDir, "libtawcroot.so")
 
     /**
      * 内置容器的 PRoot 临时目录（Android 没有 /tmp）。**私有**：容器启动一律走 [prootTmpDirFor]，

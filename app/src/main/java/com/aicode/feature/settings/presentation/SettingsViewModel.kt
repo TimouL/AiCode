@@ -9,6 +9,7 @@ import com.aicode.core.net.AppProxy
 import com.aicode.core.util.ApkInstaller
 import com.aicode.core.util.FileLogger
 import com.aicode.core.util.LogLevel
+import com.aicode.feature.agent.data.local.dao.ChatSessionDao
 import com.aicode.feature.agent.data.local.dao.LlmCallRecordDao
 import com.aicode.feature.agent.data.local.dao.RecentCallRecord
 import com.aicode.feature.agent.data.local.entity.LlmCallRecordEntity
@@ -18,9 +19,13 @@ import com.aicode.feature.agent.domain.container.ContainerImageEntry
 import com.aicode.feature.agent.domain.container.ContainerInstaller
 import com.aicode.feature.agent.domain.container.ContainerOsDetector
 import com.aicode.feature.agent.domain.container.ContainerProfile
+import com.aicode.feature.agent.domain.container.ExecutionBackend
+import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
+import com.aicode.feature.agent.presentation.run.ExecutionBackendSwitchCoordinator
 import com.aicode.feature.agent.domain.container.RemoteSshConnection
 import com.aicode.feature.agent.domain.container.RootfsSource
 import com.aicode.feature.agent.domain.container.displayLabel
+import com.aicode.feature.agent.domain.provider.ProviderRequestConcurrencyLimiter
 import com.aicode.feature.agent.domain.mcp.McpConfigRepository
 import com.aicode.feature.agent.domain.mcp.McpManager
 import com.aicode.feature.agent.domain.mcp.McpScope
@@ -75,6 +80,8 @@ import com.aicode.feature.settings.data.repository.SubagentTierSettingsRepositor
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
 import com.aicode.feature.settings.data.repository.ExecutionModeRepository
 import com.aicode.feature.settings.data.repository.GeneralSettingsRepository
+import com.aicode.feature.settings.data.repository.DEFAULT_SFTP_CHANNEL_LIMIT
+import com.aicode.feature.settings.data.repository.DEFAULT_SUBAGENT_MAX_RUNNING
 import com.aicode.feature.settings.data.repository.AgentSoundSettingsRepository
 import com.aicode.feature.settings.data.repository.KeepaliveSettingsRepository
 import com.aicode.feature.settings.data.repository.LiveNotificationSettingsRepository
@@ -86,10 +93,13 @@ import com.aicode.feature.settings.data.repository.ProxySettingsRepository
 import com.aicode.feature.settings.data.repository.ScreenOnSettingsRepository
 import com.aicode.feature.settings.data.repository.StartupSessionMode
 import com.aicode.feature.settings.data.repository.ThemeSettingsRepository
+import com.aicode.feature.settings.data.repository.AppearanceConfiguration
+import com.aicode.feature.settings.data.repository.ThemePackRepository
 import com.aicode.feature.settings.data.repository.ToolSafetySettingsRepository
 import com.aicode.feature.settings.data.repository.BackgroundSettingsRepository
 import com.aicode.feature.settings.data.repository.ImageGenModelSettingsRepository
 import com.aicode.feature.settings.data.repository.VisionModelSettingsRepository
+import com.aicode.feature.workspace.domain.RemoteAgentConfigIdentityChangedException
 import com.aicode.feature.workspace.domain.model.RemoteConnection
 import com.aicode.feature.workspace.domain.repository.RemoteRepository
 import com.aicode.feature.settings.domain.model.AIProviderConfig
@@ -103,6 +113,10 @@ import com.aicode.feature.settings.domain.service.ProviderDashboardRunner
 import com.aicode.feature.settings.domain.model.ProviderType
 import com.aicode.feature.settings.domain.model.ProxyType
 import com.aicode.R
+import com.aicode.core.theme.ThemePackSlot
+import com.aicode.feature.editor.data.lsp.LspLocalRuntime
+import com.aicode.feature.plugin.domain.PluginManager
+import com.aicode.feature.plugin.domain.PluginTheme
 import com.aicode.feature.settings.domain.repository.AIProviderRepository
 import com.aicode.feature.terminal.data.repository.TerminalSettings
 import com.aicode.feature.terminal.data.repository.TerminalSettingsRepository
@@ -113,16 +127,19 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import javax.inject.Inject
 
 sealed class FetchState {
@@ -168,17 +185,6 @@ data class McpImportUiState(
     val importedCount: Int? = null
 )
 
-data class LogViewerUiState(
-    val files: List<String> = emptyList(),
-    val selectedFileName: String? = null,
-    val filterServerName: String? = null,
-    val content: String = "",
-    val totalLines: Int = 0,
-    val shownLines: Int = 0,
-    val loading: Boolean = false,
-    val error: String? = null
-)
-
 /** 检查更新弹窗状态（全局弹窗宿主在主页 AppNavigation 层渲染，自动/手动共用）。 */
 sealed interface UpdateCheckUiState {
     data object Idle : UpdateCheckUiState
@@ -210,7 +216,9 @@ sealed interface UpdateCheckUiState {
     /** 下载或自检失败。[previous] 保留版本信息，供「重试」与「浏览器下载」继续使用。 */
     data class DownloadFailed(
         val previous: NewVersion,
-        val message: String
+        val message: String,
+        /** 换镜像只影响下载来源；自检判定同版本/更旧时换镜像无用，不展示该提示。 */
+        val showMirrorHint: Boolean = true
     ) : UpdateCheckUiState
 
     data class Error(val message: String) : UpdateCheckUiState
@@ -260,6 +268,8 @@ data class TokenStatsUiState(
     val filterProviderId: String? = null,
     /** 筛选：指定模型名（null 为不限）。 */
     val filterModel: String? = null,
+    val filterCallKind: String? = null,
+    val filterCallStatus: String? = null,
     /** 可供筛选的供应商列表（id to 名称）。 */
     val availableProviders: List<Pair<String, String>> = emptyList(),
     /** 可供筛选的模型列表。 */
@@ -272,6 +282,14 @@ private data class ModelStatsPaging(
     val paged: List<com.aicode.feature.agent.data.local.dao.ModelCallStats>,
     val page: Int,
     val total: Int
+)
+
+private data class TokenStatsQuery(
+    val period: TokenStatsPeriod,
+    val providerId: String?,
+    val model: String?,
+    val callKind: String?,
+    val callStatus: String?
 )
 
 /** 技能列表页的 UI 状态：技能 + 来源作用域 + 启停状态。 */
@@ -357,9 +375,12 @@ class SettingsViewModel @Inject constructor(
     @param:ApplicationContext private val context: Context,
     private val repository: AIProviderRepository,
     private val modelApiService: ModelApiService,
+    private val requestConcurrencyLimiter: ProviderRequestConcurrencyLimiter,
     private val modelMetadataService: ModelMetadataService,
     private val logSettingsRepository: LogSettingsRepository,
     private val themeSettingsRepository: ThemeSettingsRepository,
+    private val themePacks: ThemePackRepository,
+    private val pluginManager: PluginManager,
     private val backgroundSettingsRepository: BackgroundSettingsRepository,
     private val keepaliveSettingsRepository: KeepaliveSettingsRepository,
     private val screenOnSettingsRepository: ScreenOnSettingsRepository,
@@ -391,8 +412,11 @@ class SettingsViewModel @Inject constructor(
     private val containerOsDetector: ContainerOsDetector,
     private val executionModeRepository: ExecutionModeRepository,
     private val executionModeHolder: ExecutionModeHolder,
+    private val executionBackendRegistry: ExecutionBackendRegistry,
+    private val executionBackendSwitchCoordinator: ExecutionBackendSwitchCoordinator,
     private val remoteSshConnection: RemoteSshConnection,
     private val remoteRepository: RemoteRepository,
+    chatSessionDao: ChatSessionDao,
     private val llmCallRecordDao: LlmCallRecordDao,
     private val modelCostCalculator: ModelCostCalculator,
     private val updateCheckSettingsRepository: UpdateCheckSettingsRepository,
@@ -401,11 +425,10 @@ class SettingsViewModel @Inject constructor(
     private val apkVerifier: ApkVerifier,
     private val providerDashboardRunner: ProviderDashboardRunner,
     private val terminalSettingsRepository: TerminalSettingsRepository,
-    private val proxySettingsRepository: ProxySettingsRepository
+    private val proxySettingsRepository: ProxySettingsRepository,
+    private val lspLocalRuntime: LspLocalRuntime
 ) : ViewModel() {
     private companion object {
-        const val MAX_LOG_LINES = 1200
-
         /** 正式包的 applicationId：只有它能应用内覆盖安装 GitHub Releases 里的包。 */
         const val RELEASE_APPLICATION_ID = "com.aicode"
         const val CALLS_PAGE_SIZE = 10
@@ -438,6 +461,10 @@ class SettingsViewModel @Inject constructor(
 
     fun setTerminalFontPath(path: String) {
         viewModelScope.launch { terminalSettingsRepository.setFontPath(path) }
+    }
+
+    fun setTerminalShowPluginTabs(enabled: Boolean) {
+        viewModelScope.launch { terminalSettingsRepository.setShowPluginTabs(enabled) }
     }
 
     // ── 全局代理 ──
@@ -530,8 +557,7 @@ class SettingsViewModel @Inject constructor(
     private val _logLevel = MutableStateFlow(LogLevel.VERBOSE)
     val logLevel: StateFlow<LogLevel> = _logLevel.asStateFlow()
 
-    private val _logViewerState = MutableStateFlow(LogViewerUiState())
-    val logViewerState: StateFlow<LogViewerUiState> = _logViewerState.asStateFlow()
+    internal val logViewer = SettingsLogViewer(context, chatSessionDao, viewModelScope)
 
     private val _updateCheckState = MutableStateFlow<UpdateCheckUiState>(UpdateCheckUiState.Idle)
     val updateCheckState: StateFlow<UpdateCheckUiState> = _updateCheckState.asStateFlow()
@@ -585,8 +611,17 @@ class SettingsViewModel @Inject constructor(
     private val _maxNetworkRetries = MutableStateFlow(6)
     val maxNetworkRetries: StateFlow<Int> = _maxNetworkRetries.asStateFlow()
 
+    private val _sftpChannelLimit = MutableStateFlow(DEFAULT_SFTP_CHANNEL_LIMIT)
+    val sftpChannelLimit: StateFlow<Int> = _sftpChannelLimit.asStateFlow()
+
+    private val _subagentMaxRunning = MutableStateFlow(DEFAULT_SUBAGENT_MAX_RUNNING)
+    val subagentMaxRunning: StateFlow<Int> = _subagentMaxRunning.asStateFlow()
+
     private val _enterToSend = MutableStateFlow(false)
     val enterToSend: StateFlow<Boolean> = _enterToSend.asStateFlow()
+
+    private val _autoExpandReasoning = MutableStateFlow(true)
+    val autoExpandReasoning: StateFlow<Boolean> = _autoExpandReasoning.asStateFlow()
 
     private val _compactionThresholdPercent = MutableStateFlow(85)
     val compactionThresholdPercent: StateFlow<Int> = _compactionThresholdPercent.asStateFlow()
@@ -611,6 +646,13 @@ class SettingsViewModel @Inject constructor(
 
     private val _dynamicColorEnabled = MutableStateFlow(false)
     val dynamicColorEnabled: StateFlow<Boolean> = _dynamicColorEnabled.asStateFlow()
+
+    internal val appearance = themePacks.appearanceFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AppearanceConfiguration.Default)
+    internal val availableThemePacks = pluginManager.plugins
+        .map { installed -> installed.filter { it.isActive }.flatMap { it.content.themes }.sortedBy { it.spec.name } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    internal val themePacksLoaded = pluginManager.isLoaded
 
     /** 全局自定义背景图文件路径（null=未设置），供设置弹窗展示与预览。 */
     private val _backgroundImagePath = MutableStateFlow<String?>(null)
@@ -773,8 +815,38 @@ class SettingsViewModel @Inject constructor(
     /** 当前执行模式（本地 PRoot / 远程 SSH），供 UI 判断是否显示远程连接指示器。 */
     val executionMode: StateFlow<ExecutionMode> = executionModeHolder.mode
 
+    /** 当前激活的执行后端（内置 PRoot / 内置 SSH / 插件执行后端）。 */
+    val activeBackend: StateFlow<ExecutionBackend> = executionBackendRegistry.activeBackend
+
+    /** 当前激活的执行后端 ID。 */
+    val activeBackendId: StateFlow<String> = executionBackendRegistry.activeBackendId
+
+    /** 插件注册的非内置执行后端列表。 */
+    val pluginExecutionBackends: StateFlow<List<ExecutionBackend>> = executionBackendRegistry.backends
+        .map { backends ->
+            backends.filter {
+                it.id != ExecutionBackendRegistry.BUILTIN_LOCAL_PROOT_ID &&
+                    it.id != ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID
+            }
+        }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
     /** 远程 SSH 连接状态，供 UI 显示指示器。 */
     val connectionState: StateFlow<ConnectionState> = remoteSshConnection.connectionState
+
+    /** 顶栏连接失败时的「重连」：立即尝试一次，失败后保持 FAILED 供再次点击。 */
+    fun reconnectSsh() {
+        remoteSshConnection.clearHostKeyDismissal()
+        viewModelScope.launch {
+            try {
+                remoteSshConnection.tryReconnectIfDisconnected()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                FileLogger.w("SettingsViewModel", "手动重连 SSH 失败", e)
+            }
+        }
+    }
 
     /** Token 统计：当前选中的统计周期。 */
     private val _tokenStatsPeriod = MutableStateFlow(TokenStatsPeriod.LAST_7_DAYS)
@@ -800,6 +872,9 @@ class SettingsViewModel @Inject constructor(
     /** Token 统计：模型筛选（null 为全部）。 */
     private val _filterModel = MutableStateFlow<String?>(null)
     val filterModel: StateFlow<String?> = _filterModel.asStateFlow()
+
+    private val _filterCallKind = MutableStateFlow<String?>(null)
+    private val _filterCallStatus = MutableStateFlow<String?>(null)
 
     /** 工作区已配置的远程连接通道，供容器镜像 SSH 模式下拉复用。 */
     val remoteConnections: StateFlow<List<RemoteConnection>> = remoteRepository.getConnections()
@@ -865,9 +940,8 @@ class SettingsViewModel @Inject constructor(
         }
         viewModelScope.launch {
             launch {
-                repository.getAllProviders().collectLatest {
-                    _providers.value = it
-                }
+                repository.getAllProviders()
+                    .collectLatest { _providers.value = it }
             }
 
             launch {
@@ -994,8 +1068,26 @@ class SettingsViewModel @Inject constructor(
             }
 
             launch {
+                generalSettingsRepository.sftpChannelLimitFlow.collectLatest {
+                    _sftpChannelLimit.value = it
+                }
+            }
+
+            launch {
+                generalSettingsRepository.subagentMaxRunningFlow.collectLatest {
+                    _subagentMaxRunning.value = it
+                }
+            }
+
+            launch {
                 generalSettingsRepository.enterToSendFlow.collectLatest {
                     _enterToSend.value = it
+                }
+            }
+
+            launch {
+                generalSettingsRepository.autoExpandReasoningFlow.collectLatest {
+                    _autoExpandReasoning.value = it
                 }
             }
 
@@ -1111,22 +1203,35 @@ class SettingsViewModel @Inject constructor(
                 refreshSkills()
             }
 
-            // 全局技能/子代理在远程模式下以远端为源，本地目录监听（skills.changes）不会触发；
-            // 执行模式切换或远程连接就绪后需重扫，否则列表停留在旧环境的内容。
             launch {
-                executionMode.collectLatest {
-                    refreshSkills()
-                    refreshSubAgents()
+                combine(
+                    executionBackendRegistry.activeBackend,
+                    connectionState
+                ) { backend, state ->
+                    Triple(
+                        backend,
+                        state.takeIf { backend.id == ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID },
+                        backend.environmentCacheKey()
+                    )
                 }
-            }
-
-            launch {
-                connectionState.collectLatest { state ->
-                    if (state == ConnectionState.CONNECTED) {
-                        refreshSkills()
-                        refreshSubAgents()
+                    .distinctUntilChanged { old, new ->
+                        old.first === new.first &&
+                            old.first.id == new.first.id &&
+                            old.first.instanceId == new.first.instanceId &&
+                            old.second == new.second &&
+                            old.third == new.third
                     }
-                }
+                    .collectLatest { (backend, state, _) ->
+                        if (backend.id == ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID &&
+                            state != ConnectionState.CONNECTED
+                        ) {
+                            _skills.value = emptyList()
+                            _subAgents.value = emptyList()
+                            return@collectLatest
+                        }
+                        refreshSkillsNow()
+                        refreshSubAgentsNow()
+                    }
             }
 
             launch {
@@ -1149,12 +1254,16 @@ class SettingsViewModel @Inject constructor(
 
             launch {
                 combine(
-                    _tokenStatsPeriod,
-                    _filterProviderId,
-                    _filterModel
-                ) { period, filterProviderId, filterModel ->
-                    Triple(period, filterProviderId, filterModel)
-                }.flatMapLatest { (period, filterProviderId, filterModel) ->
+                    combine(_tokenStatsPeriod, _filterProviderId, _filterModel) { period, providerId, model ->
+                        Triple(period, providerId, model)
+                    },
+                    combine(_filterCallKind, _filterCallStatus) { kind, status -> kind to status }
+                ) { filters, callFilters ->
+                    TokenStatsQuery(filters.first, filters.second, filters.third, callFilters.first, callFilters.second)
+                }.flatMapLatest { query ->
+                    val period = query.period
+                    val filterProviderId = query.providerId
+                    val filterModel = query.model
                     val start = period.startMillis(System.currentTimeMillis())
                     val tz = java.util.TimeZone.getDefault().getOffset(System.currentTimeMillis()).toLong()
                     combine(
@@ -1191,10 +1300,17 @@ class SettingsViewModel @Inject constructor(
                             llmCallRecordDao.getModelProviderCostStats(start, filterProviderId, filterModel)
                         ) { modelPaging, costStats -> modelPaging to costStats },
                         // 明细分页：页号或总数变化时重查当前页，其余聚合不重复计算
-                        combine(_tokenStatsPage, llmCallRecordDao.getCallsCount(start, filterProviderId, filterModel)) { page, total -> page to total }
+                        combine(
+                            _tokenStatsPage,
+                            llmCallRecordDao.getCallsCount(
+                                start, filterProviderId, filterModel, query.callKind, query.callStatus
+                            )
+                        ) { page, total -> page to total }
                             .flatMapLatest { (page, total) ->
-                                llmCallRecordDao.getRecentCalls(start, CALLS_PAGE_SIZE, page * CALLS_PAGE_SIZE, filterProviderId, filterModel)
-                                    .map { calls -> Triple(calls, total, page) }
+                                llmCallRecordDao.getRecentCalls(
+                                    start, CALLS_PAGE_SIZE, page * CALLS_PAGE_SIZE,
+                                    filterProviderId, filterModel, query.callKind, query.callStatus
+                                ).map { calls -> Triple(calls, total, page) }
                             },
                         // 可选筛选选项列表（全局不限过滤条件时的渠道与模型列表）
                         combine(
@@ -1238,6 +1354,8 @@ class SettingsViewModel @Inject constructor(
                             recentCallCosts = costs.first,
                             filterProviderId = filterProviderId,
                             filterModel = filterModel,
+                            filterCallKind = query.callKind,
+                            filterCallStatus = query.callStatus,
                             availableProviders = availableProviders,
                             availableModels = availableModels,
                             providerKeyCounts = keyCounts
@@ -1502,8 +1620,14 @@ class SettingsViewModel @Inject constructor(
 
     /** 重新扫描技能（进入设置页 / 启停切换后调用，反映磁盘上增删改）。 */
     fun refreshSkills() {
-        viewModelScope.launch {
-            _skills.value = withContext(Dispatchers.IO) {
+        viewModelScope.launch { refreshSkillsNow() }
+    }
+
+    private suspend fun refreshSkillsNow() {
+        val backend = executionBackendRegistry.currentBackend()
+        val refreshed = try {
+            withContext(Dispatchers.IO) {
+                skillRepository.refreshDirectoryCache()
                 val disabled = skillRepository.disabledNames()
                 skillRepository.listAllSkills().map { entry ->
                     SkillUiEntry(
@@ -1516,7 +1640,20 @@ class SettingsViewModel @Inject constructor(
                     )
                 }
             }
+        } catch (error: java.io.IOException) {
+            if (error is java.io.InterruptedIOException) throw error
+            if (isTransientRemoteConfigError(error)) {
+                FileLogger.d("Settings", "技能清单等待 SSH 就绪")
+            } else {
+                FileLogger.w("Settings", "技能清单读取失败", error)
+            }
+            emptyList()
         }
+        if (executionBackendRegistry.currentBackend() !== backend) return
+        if (backend.id == ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID &&
+            connectionState.value != ConnectionState.CONNECTED
+        ) return
+        _skills.value = refreshed
     }
 
     /** 切换技能的启用/禁用状态（写入对应作用域的 skills.json）。 */
@@ -1657,8 +1794,14 @@ class SettingsViewModel @Inject constructor(
 
     /** 重新扫描子代理定义（进入设置页 / 删除后调用，反映盘上增删改）。 */
     fun refreshSubAgents() {
-        viewModelScope.launch {
-            _subAgents.value = withContext(Dispatchers.IO) {
+        viewModelScope.launch { refreshSubAgentsNow() }
+    }
+
+    private suspend fun refreshSubAgentsNow() {
+        val backend = executionBackendRegistry.currentBackend()
+        val refreshed = try {
+            withContext(Dispatchers.IO) {
+                agentDefinitionRepository.refreshDirectoryCache()
                 val disabled = agentDefinitionRepository.disabledNames()
                 agentDefinitionRepository.listAll().map { entry ->
                     SubAgentUiEntry(
@@ -1678,7 +1821,20 @@ class SettingsViewModel @Inject constructor(
                     )
                 }
             }
+        } catch (error: java.io.IOException) {
+            if (error is java.io.InterruptedIOException) throw error
+            if (isTransientRemoteConfigError(error)) {
+                FileLogger.d("Settings", "子代理清单等待 SSH 就绪")
+            } else {
+                FileLogger.w("Settings", "子代理清单读取失败", error)
+            }
+            emptyList()
         }
+        if (executionBackendRegistry.currentBackend() !== backend) return
+        if (backend.id == ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID &&
+            connectionState.value != ConnectionState.CONNECTED
+        ) return
+        _subAgents.value = refreshed
     }
 
     /** 切换子代理启用/禁用（写入对应作用域的 agents.json）；禁用后不再进主代理的可派发清单。 */
@@ -1769,8 +1925,8 @@ class SettingsViewModel @Inject constructor(
     // ── 检查更新 ──
 
     /**
-     * 检查更新。手动模式（关于页点击）不受开关与每日限制；自动模式（主页启动）
-     * 需开关开启且当天未检测过，失败时静默（不弹错误窗），无论结果都记录当天已检。
+     * 检查更新。手动模式（关于页点击）不受开关与间隔限制；自动模式（主页启动）
+     * 需开关开启且距上次自动检测已满 12 小时，失败时静默（不弹错误窗），无论结果都记录检测时间。
      */
     fun checkUpdate(manual: Boolean) {
         val current = _updateCheckState.value
@@ -1786,7 +1942,7 @@ class SettingsViewModel @Inject constructor(
         }
         if (!manual) {
             if (!updateCheckSettingsRepository.autoCheckEnabled) return
-            if (updateCheckSettingsRepository.hasCheckedToday()) return
+            if (updateCheckSettingsRepository.hasCheckedRecently()) return
         }
         viewModelScope.launch {
             // 手动检查显示「检测中」反馈；自动检查全程无感，仅检测到新版本才弹窗
@@ -1821,7 +1977,7 @@ class SettingsViewModel @Inject constructor(
                 result = result
             )
             if (!manual) {
-                updateCheckSettingsRepository.markCheckedToday()
+                updateCheckSettingsRepository.markCheckedNow()
             }
         }
     }
@@ -1899,7 +2055,8 @@ class SettingsViewModel @Inject constructor(
                     } else {
                         _updateCheckState.value = UpdateCheckUiState.DownloadFailed(
                             previous = target,
-                            message = verifyFailureMessage(verify)
+                            message = verifyFailureMessage(verify),
+                            showMirrorHint = verify !is ApkVerifyResult.NotNewer
                         )
                     }
                 }
@@ -1978,105 +2135,6 @@ class SettingsViewModel @Inject constructor(
         context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "unknown"
     }.getOrDefault("unknown")
 
-    /**
-     * 判断日志行是否属于某个 MCP server：只认 MCP 组件写下的日志（tag 以 `Mcp` 开头，
-     * 如 McpManager/McpClient/McpStdioTransport/McpTool），且消息里引用了该 server——
-     * 要么是消息前缀 `[名字]`，要么是命名空间工具名 `mcp__名字__`。
-     * 不能只按 server 名做子串匹配：那会把任何恰好提到该名字的无关日志一并捞进来。
-     */
-    private fun isMcpServerLogLine(line: String, serverName: String): Boolean {
-        if (!line.contains("[Mcp")) return false
-        return line.contains("[$serverName]") || line.contains("mcp__${serverName}__")
-    }
-
-    /** 标准日志行的开头（时间 + 等级），用于区分堆栈续行。与 FileLogger 落盘格式对齐。 */
-    private val logLinePrefixRegex = Regex("""^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} (?:VERBOSE|DEBUG|INFO|WARN|ERROR) """)
-
-    /**
-     * 按 MCP server 过滤日志：命中的标准日志行连同其后的堆栈续行一并保留。
-     * 堆栈续行本身不含 tag 与 server 名，逐行匹配会把报错的堆栈整段丢掉。
-     */
-    private fun filterMcpServerLines(rawLines: List<String>, serverName: String): List<String> {
-        val result = ArrayList<String>()
-        var keepContinuation = false
-        for (line in rawLines) {
-            if (logLinePrefixRegex.containsMatchIn(line)) {
-                keepContinuation = isMcpServerLogLine(line, serverName)
-                if (keepContinuation) result.add(line)
-            } else if (keepContinuation) {
-                result.add(line)
-            }
-        }
-        return result
-    }
-
-    fun refreshLogs(filterServerName: String? = _logViewerState.value.filterServerName, silent: Boolean = false) {
-        loadLogs(
-            filterServerName = filterServerName?.takeIf { it.isNotBlank() },
-            preferredFileName = _logViewerState.value.selectedFileName,
-            silent = silent
-        )
-    }
-
-    fun selectLogFile(fileName: String) {
-        loadLogs(
-            filterServerName = _logViewerState.value.filterServerName,
-            preferredFileName = fileName
-        )
-    }
-
-    private fun loadLogs(filterServerName: String?, preferredFileName: String?, silent: Boolean = false) {
-        viewModelScope.launch {
-            if (!silent) {
-                _logViewerState.update {
-                    it.copy(
-                        loading = true,
-                        filterServerName = filterServerName,
-                        error = null
-                    )
-                }
-            }
-            val state = withContext(Dispatchers.IO) {
-                runCatching {
-                    val files = FileLogger.listLogFiles()
-                    val todayName = "log-${java.time.LocalDate.now()}.txt"
-                    val selected = files.firstOrNull { it.name == preferredFileName }
-                        ?: files.firstOrNull { it.name == todayName }
-                        ?: files.lastOrNull()
-                    if (selected == null) {
-                        return@runCatching LogViewerUiState(
-                            filterServerName = filterServerName,
-                            error = context.getString(R.string.settings_log_no_files)
-                        )
-                    }
-
-                    val rawLines = selected.readLines(Charsets.UTF_8)
-                    val filteredLines = if (filterServerName.isNullOrBlank()) {
-                        rawLines
-                    } else {
-                        filterMcpServerLines(rawLines, filterServerName)
-                    }
-                    val visibleLines = filteredLines.takeLast(MAX_LOG_LINES)
-
-                    LogViewerUiState(
-                        files = files.map { it.name },
-                        selectedFileName = selected.name,
-                        filterServerName = filterServerName,
-                        content = visibleLines.joinToString("\n"),
-                        totalLines = filteredLines.size,
-                        shownLines = visibleLines.size
-                    )
-                }.getOrElse { e ->
-                    LogViewerUiState(
-                        filterServerName = filterServerName,
-                        error = context.getString(R.string.settings_log_read_failed, e.message ?: "")
-                    )
-                }
-            }
-            _logViewerState.value = state
-        }
-    }
-
     // 仅持久化标志位——启停 Service 由 AIEditorApp 监听 enabledFlow 统一完成。
     fun setKeepaliveEnabled(enabled: Boolean) {
         viewModelScope.launch {
@@ -2144,10 +2202,31 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
+    /** 远程模式下并发的 SFTP 通道上限。 */
+    fun setSftpChannelLimit(limit: Int) {
+        viewModelScope.launch {
+            generalSettingsRepository.setSftpChannelLimit(limit)
+        }
+    }
+
+    /** 每个会话同时运行的子代理上限。 */
+    fun setSubagentMaxRunning(limit: Int) {
+        viewModelScope.launch {
+            generalSettingsRepository.setSubagentMaxRunning(limit)
+        }
+    }
+
     /** 回车键是否直接发送消息。 */
     fun setEnterToSend(enabled: Boolean) {
         viewModelScope.launch {
             generalSettingsRepository.setEnterToSend(enabled)
+        }
+    }
+
+    /** 思考卡片是否默认展开正文。 */
+    fun setAutoExpandReasoning(enabled: Boolean) {
+        viewModelScope.launch {
+            generalSettingsRepository.setAutoExpandReasoning(enabled)
         }
     }
 
@@ -2202,6 +2281,50 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch {
             themeSettingsRepository.setDynamicColorEnabled(enabled)
         }
+    }
+
+    internal fun loadThemePacks() {
+        viewModelScope.launch(Dispatchers.IO) { pluginManager.ensureLoaded() }
+    }
+
+    internal suspend fun applyThemePack(theme: PluginTheme, slots: Set<ThemePackSlot>): Boolean =
+        pluginManager.applyTheme(theme, slots)
+
+    internal suspend fun selectAppearancePreset(id: String): Boolean = updateThemeSource {
+        themeSettingsRepository.setThemePresetId(id)
+    }
+
+    internal suspend fun selectDynamicAppearance(): Boolean = updateThemeSource {
+        themeSettingsRepository.setDynamicColorEnabled(true)
+    }
+
+    internal suspend fun useBuiltInIcons(): Boolean = updateThemeSource {
+        themePacks.useBuiltInIcons()
+    }
+
+    internal suspend fun selectTerminalAppearance(id: String): Boolean = updateThemeSource {
+        terminalSettingsRepository.setThemeId(id)
+    }
+
+    internal suspend fun useBuiltInEditorTheme(): Boolean = updateThemeSource {
+        themePacks.useBuiltInEditorTheme()
+    }
+
+    internal suspend fun selectAppearanceBackground(usePersonal: Boolean): Boolean = updateThemeSource {
+        backgroundAlphaWriteJob?.cancel()
+        themePacks.selectBackground(usePersonal)
+    }
+
+    internal suspend fun resetAppearanceSources(): Boolean = updateThemeSource {
+        backgroundAlphaWriteJob?.cancel()
+        themePacks.resetSources()
+    }
+
+    private suspend fun updateThemeSource(update: suspend () -> Unit): Boolean = try {
+        update()
+        true
+    } catch (_: IOException) {
+        false
     }
 
     /** 选择新背景图（拷贝到私有目录后替换）。 */
@@ -2259,24 +2382,42 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
+    /** 切换到指定执行后端（内置或插件后端），并持久化 activeBackendId。 */
+    fun setActiveExecutionBackend(id: String) {
+        viewModelScope.launch {
+            if (executionBackendRegistry.currentBackend().id != id) {
+                executionBackendSwitchCoordinator.cleanup(executionBackendRegistry.currentBackend())
+            }
+            executionBackendRegistry.setActiveBackend(id)
+            executionModeRepository.setActiveBackendId(executionBackendRegistry.currentBackend().id)
+        }
+    }
+
     /** 把 [id] 应用为当前激活 profile：持久化 + 按 mode 切执行模式。找不到时回退列表第一个，再兜底内置。 */
     private suspend fun applyProfile(id: String) {
         val profile = _customProfiles.value.firstOrNull { it.id == id }
             ?: ContainerProfile.BUILTIN_ALPINE.takeIf { it.id == id }
             ?: _customProfiles.value.firstOrNull()
             ?: return
+        if (profile.mode == ExecutionMode.REMOTE_SSH && profile.rootfsSource !is RootfsSource.RemoteSsh) return
+        val targetBackendId = when (profile.mode) {
+            ExecutionMode.LOCAL_PROOT -> ExecutionBackendRegistry.BUILTIN_LOCAL_PROOT_ID
+            ExecutionMode.REMOTE_SSH -> ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID
+        }
+        if (_activeProfileId.value != profile.id || executionBackendRegistry.currentBackend().id != targetBackendId) {
+            executionBackendSwitchCoordinator.cleanup(executionBackendRegistry.currentBackend())
+        }
         containerSettingsRepository.setActiveProfile(profile.id)
         when (profile.mode) {
             ExecutionMode.LOCAL_PROOT -> {
-                executionModeRepository.setExecutionMode(ExecutionMode.LOCAL_PROOT)
-                executionModeHolder.setMode(ExecutionMode.LOCAL_PROOT)
+                executionModeRepository.setActiveBackendId(ExecutionBackendRegistry.BUILTIN_LOCAL_PROOT_ID)
+                executionBackendRegistry.setActiveBackend(ExecutionBackendRegistry.BUILTIN_LOCAL_PROOT_ID)
             }
 
             ExecutionMode.REMOTE_SSH -> {
-                if (profile.rootfsSource !is RootfsSource.RemoteSsh) return
                 // 连接参数由 ActiveRemoteConnectionResolver 按激活 profile 实时解析，AIEditorApp 的常驻订阅据此重连。
-                executionModeRepository.setExecutionMode(ExecutionMode.REMOTE_SSH)
-                executionModeHolder.setMode(ExecutionMode.REMOTE_SSH)
+                executionModeRepository.setActiveBackendId(ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID)
+                executionBackendRegistry.setActiveBackend(ExecutionBackendRegistry.BUILTIN_REMOTE_SSH_ID)
             }
         }
     }
@@ -2285,11 +2426,14 @@ class SettingsViewModel @Inject constructor(
     fun resetContainer(profile: ContainerProfile) {
         if (_containerReset.value != null) return
         viewModelScope.launch {
-            if (profile.isBuiltin) {
-                containerSettingsRepository.upsertCustomProfile(ContainerProfile.BUILTIN_ALPINE)
-            }
-            withResetProgress(profile) { onProgress ->
-                containerInstaller.resetRootfs(profile, onProgress)
+            // 与 LSP 启动共享维护门控：先终止旧进程并拒绝新进程，再删除 rootfs。
+            withLspMaintenance {
+                if (profile.isBuiltin) {
+                    containerSettingsRepository.upsertCustomProfile(ContainerProfile.BUILTIN_ALPINE)
+                }
+                withResetProgress(profile) { onProgress ->
+                    containerInstaller.resetRootfs(profile, onProgress)
+                }
             }
         }
     }
@@ -2302,6 +2446,17 @@ class SettingsViewModel @Inject constructor(
         }
         withResetProgress(profile) { onProgress ->
             containerInstaller.deleteCustomRootfs(profile, onProgress)
+        }
+    }
+
+    /** LSP 维护门控失败时中止容器操作（fail closed），不把异常抛到 viewModelScope 造成崩溃。 */
+    private suspend fun withLspMaintenance(block: suspend () -> Unit) {
+        try {
+            lspLocalRuntime.withMaintenance(block)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FileLogger.w("SettingsViewModel", "LSP 维护门控失败，已中止容器操作: ${e.javaClass.simpleName}")
         }
     }
 
@@ -2355,25 +2510,42 @@ class SettingsViewModel @Inject constructor(
     /** 编辑自定义 profile：覆盖配置；若镜像来源变了则删旧 rootfs 触发重新解压。 */
     fun editCustomContainerProfile(profile: ContainerProfile) {
         viewModelScope.launch {
-            val old = _customProfiles.value.firstOrNull { it.id == profile.id }
-            val oldUri = (old?.rootfsSource as? RootfsSource.LocalFile)?.uri
-            val newUri = (profile.rootfsSource as? RootfsSource.LocalFile)?.uri
-            if (old != null && oldUri != newUri) {
-                cleanRootfsWithProgress(profile)
+            // 镜像来源变化 = reimport：整个清理+保存过程都挡住 LSP 新进程，避免旧 ty 进程钉在旧 rootfs。
+            withLspMaintenance {
+                val old = _customProfiles.value.firstOrNull { it.id == profile.id }
+                if (_activeProfileId.value == profile.id && old != profile) {
+                    executionBackendSwitchCoordinator.cleanup(executionBackendRegistry.currentBackend())
+                }
+                val oldUri = (old?.rootfsSource as? RootfsSource.LocalFile)?.uri
+                val newUri = (profile.rootfsSource as? RootfsSource.LocalFile)?.uri
+                if (old != null && oldUri != newUri) {
+                    cleanRootfsWithProgress(profile)
+                }
+                containerSettingsRepository.upsertCustomProfile(profile)
             }
-            containerSettingsRepository.upsertCustomProfile(profile)
         }
     }
 
     /** 删除容器 profile（内置 Alpine 也可删，删光后由空态恢复），连带清理本地 rootfs。 */
     fun deleteContainerProfile(profile: ContainerProfile) {
         viewModelScope.launch {
-            containerSettingsRepository.deleteCustomProfile(profile.id)
-            cleanRootfsWithProgress(profile)
-            if (_activeProfileId.value == profile.id) {
-                // 删除的是当前激活项：切到剩余第一个；列表空则回退内置 id（引擎 Alpine 兜底）
-                val remaining = _customProfiles.value.filterNot { it.id == profile.id }
-                applyProfile(remaining.firstOrNull()?.id ?: ContainerProfile.BUILTIN_ID)
+            // 删除 profile/rootfs 期间终止并挡住 LSP，防止旧进程在目录删除后继续持有 fd。
+            withLspMaintenance {
+                if (_activeProfileId.value == profile.id) {
+                    executionBackendSwitchCoordinator.cleanup(executionBackendRegistry.currentBackend())
+                }
+                containerSettingsRepository.deleteCustomProfile(profile.id)
+                if (_defaultContainerId.value == profile.id) {
+                    val next = _customProfiles.value
+                        .firstOrNull { it.id != profile.id && it.mode == ExecutionMode.LOCAL_PROOT }
+                    containerSettingsRepository.setDefaultContainerId(next?.id ?: ContainerProfile.BUILTIN_ID)
+                }
+                cleanRootfsWithProgress(profile)
+                if (_activeProfileId.value == profile.id) {
+                    // 删除的是当前激活项：切到剩余第一个；列表空则回退内置 id（引擎 Alpine 兜底）
+                    val remaining = _customProfiles.value.filterNot { it.id == profile.id }
+                    applyProfile(remaining.firstOrNull()?.id ?: ContainerProfile.BUILTIN_ID)
+                }
             }
         }
     }
@@ -2613,9 +2785,13 @@ class SettingsViewModel @Inject constructor(
 
     /** 清除所有筛选条件。 */
     fun clearTokenStatsFilters() {
-        if (_filterProviderId.value == null && _filterModel.value == null) return
+        if (_filterProviderId.value == null && _filterModel.value == null &&
+            _filterCallKind.value == null && _filterCallStatus.value == null
+        ) return
         _filterProviderId.value = null
         _filterModel.value = null
+        _filterCallKind.value = null
+        _filterCallStatus.value = null
         _tokenStatsPage.value = 0
         _providerStatsPage.value = 0
         _modelStatsPage.value = 0
@@ -2646,6 +2822,18 @@ class SettingsViewModel @Inject constructor(
         )
     }
 
+    fun setFilterCallKind(kind: String?) {
+        if (_filterCallKind.value == kind) return
+        _filterCallKind.value = kind
+        _tokenStatsPage.value = 0
+    }
+
+    fun setFilterCallStatus(status: String?) {
+        if (_filterCallStatus.value == status) return
+        _filterCallStatus.value = status
+        _tokenStatsPage.value = 0
+    }
+
     /** 调用明细翻页；越界时钳制到合法范围。 */
     fun setTokenStatsPage(page: Int) {
         val total = _tokenStats.value.callsTotal
@@ -2673,6 +2861,8 @@ class SettingsViewModel @Inject constructor(
             llmCallRecordDao.deleteAll()
             _filterProviderId.value = null
             _filterModel.value = null
+            _filterCallKind.value = null
+            _filterCallStatus.value = null
             _tokenStatsPage.value = 0
             _providerStatsPage.value = 0
             _modelStatsPage.value = 0
@@ -2747,7 +2937,7 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
-    /** 批量删除提供商（列表多选批量操作）。Room 单事务提交，删完 Flow 自动刷新列表。 */
+    /** 批量删除提供商（列表多选批量操作）。 */
     fun deleteProviders(ids: Collection<String>) {
         if (ids.isEmpty()) return
         viewModelScope.launch {
@@ -2772,20 +2962,23 @@ class SettingsViewModel @Inject constructor(
     fun fetchModels(provider: AIProviderConfig) {
         viewModelScope.launch {
             _fetchState.value = FetchState.Loading
-            modelApiService.fetchModels(provider.baseUrl, provider.firstUsableApiKey, provider.type, provider.useFullUrl, provider.customHeaders)
-                .onSuccess { result ->
-                    _fetchState.value = FetchState.Success(result.models, result.debugInfo)
-                    resolveModelMetadata(provider.id, provider.type, result.models)
-                }
-                .onFailure { error ->
-                    val debug = (error as? com.aicode.feature.settings.data.remote.FetchModelsException)?.debugInfo
-                    _fetchState.value = FetchState.Error(
-                        error.message ?: context.getString(R.string.settings_models_fetch_failed),
-                        debug
-                    )
-                }
+            requestConcurrencyLimiter.withPermit(provider.id, provider.maxConcurrentRequests) {
+                modelApiService.fetchModels(provider.effectiveBaseUrl(), provider.firstUsableApiKey, provider.type, provider.useFullUrl, provider.customHeaders)
+            }.onSuccess { result ->
+                _fetchState.value = FetchState.Success(result.models, result.debugInfo)
+                resolveModelMetadata(provider.id, provider.type, result.models)
+            }.onFailure { error ->
+                val debug = (error as? com.aicode.feature.settings.data.remote.FetchModelsException)?.debugInfo
+                _fetchState.value = FetchState.Error(
+                    error.message ?: context.getString(R.string.settings_models_fetch_failed),
+                    debug
+                )
+            }
         }
     }
+
+    suspend fun resolveAutoModelMetadata(type: ProviderType, modelId: String): ModelMetadata =
+        modelMetadataService.resolveAuto(type, modelId)
 
     fun resolveModelMetadata(providerId: String, type: ProviderType, modelIds: List<String>) {
         val normalizedIds = modelIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
@@ -2833,7 +3026,9 @@ class SettingsViewModel @Inject constructor(
     fun testModel(provider: AIProviderConfig, model: String) {
         viewModelScope.launch {
             _testing.update { it + model }
-            val result = modelApiService.testModel(provider.baseUrl, provider.firstUsableApiKey, provider.type, provider.useFullUrl, provider.useResponseApi, model, provider.customHeaders)
+            val result = requestConcurrencyLimiter.withPermit(provider.id, provider.maxConcurrentRequests) {
+                modelApiService.testModel(provider.effectiveBaseUrl(), provider.firstUsableApiKey, provider.type, provider.useFullUrl, provider.useResponseApi, model, provider.customHeaders)
+            }
             _testResults.update { it + (model to result) }
             _testing.update { it - model }
         }
@@ -2845,7 +3040,9 @@ class SettingsViewModel @Inject constructor(
      * 测试中的行集合与结果由弹层自己按 provider+模型持有。
      */
     suspend fun runModelTest(provider: AIProviderConfig, model: String): ModelTestResult =
-        modelApiService.testModel(provider.baseUrl, provider.firstUsableApiKey, provider.type, provider.useFullUrl, provider.useResponseApi, model, provider.customHeaders)
+        requestConcurrencyLimiter.withPermit(provider.id, provider.maxConcurrentRequests) {
+            modelApiService.testModel(provider.effectiveBaseUrl(), provider.firstUsableApiKey, provider.type, provider.useFullUrl, provider.useResponseApi, model, provider.customHeaders)
+        }
 
     fun clearTestResults() {
         _testResults.value = emptyMap()
@@ -2939,6 +3136,17 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch { toolSafetySettingsRepository.setDisableSafetyInterception(disabled) }
     }
 }
+
+/**
+ * 远程模式下技能/子代理清单的“暂不可用”是否属于瞬态：
+ * - 刚启动/刚切换模式时 SSH 配置或主目录尚未就绪（异常文案标识）；
+ * - 读取过程中连接身份变化（刚好连上或重连，见 [RemoteAgentConfigIdentityChangedException]）。
+ * 这两类后续会被连接就绪/文件变更监听重扫补齐，不应按故障打 WARN。
+ */
+private fun isTransientRemoteConfigError(error: java.io.IOException): Boolean =
+    error is RemoteAgentConfigIdentityChangedException ||
+        error.message == "SSH configuration unavailable" ||
+        error.message == "SSH home unavailable"
 
 /** 读取公告 md（zh 用中文版，其余英文版）；跟随系统语言时按系统语言判断。读取失败返回空串（空内容不弹窗）。 */
 private fun loadContainerAnnouncement(context: Context, languageTag: String?): String {

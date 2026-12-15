@@ -25,6 +25,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -64,11 +65,12 @@ class ContextCompactor @Inject constructor(
         systemPrompt: String = "",
         tools: List<AgentTool> = emptyList(),
         currentInputTokens: Int = 0,
-        onEvent: suspend (AgentEvent) -> Unit = {}
+        onEvent: suspend (AgentEvent) -> Unit = {},
+        persistence: TurnPersistence? = null
     ): CompactionResult {
         val eventContext = currentCoroutineContext().minusKey(Job)
         return withContext(Dispatchers.Default) {
-            compactOnBackground(messages, aiProvider, sessionId, force, windowProvider, systemPrompt, tools, currentInputTokens) { event ->
+            compactOnBackground(messages, aiProvider, sessionId, force, windowProvider, systemPrompt, tools, currentInputTokens, persistence) { event ->
                 withContext(eventContext) { onEvent(event) }
             }
         }
@@ -83,41 +85,65 @@ class ContextCompactor @Inject constructor(
         systemPrompt: String,
         tools: List<AgentTool>,
         currentInputTokens: Int,
+        persistence: TurnPersistence?,
         onEvent: suspend (AgentEvent) -> Unit
     ): CompactionResult {
         val unchanged = CompactionResult(messages, compacted = false)
         val windowModel = windowProvider ?: aiProvider
         val metadata = modelMetadataService.resolve(windowModel.providerId, inferProviderType(windowModel), windowModel.model)
         val inputBudget = ModelContextPolicy.effectiveInputBudget(metadata)
-        val estimatedTokens = CompactionText.estimateRequest(systemPrompt, tools, messages)
+        val estimatedTokens = ContextTokenEstimator.estimate(systemPrompt, messages, tools)
         val currentTokens = currentInputTokens.takeIf { it > 0 } ?: estimatedTokens
         val threshold = (inputBudget * generalSettingsRepository.compactionThresholdPercent() / 100.0).toInt()
         if (messages.isEmpty() || (!force && currentTokens < threshold && currentTokens < inputBudget)) return unchanged
+
+        var splitIndex = CompactionText.selectTailStartIndex(messages, inputBudget)
+        if (force && splitIndex <= 0) splitIndex = messages.lastIndex
+        splitIndex = CompactionText.adjustSplitIndex(messages, splitIndex)
+        // 固定开销（系统提示词 + 工具定义）加上必须原样保留的最近上下文就已经压不到触发线以下时，
+        // 压缩只会白花一轮摘要调用，下一次请求又立刻重新触发；窗口小的模型最容易遇到。已经超出预算时仍要试。
+        if (!force && currentTokens < inputBudget && splitIndex > 0) {
+            val retainedTokens = ContextTokenEstimator.estimate(systemPrompt, messages.drop(splitIndex), tools)
+            if (retainedTokens >= threshold) {
+                FileLogger.i(TAG, "保留部分已达 $retainedTokens tokens（触发线 $threshold），压缩无法降到触发线以下，跳过")
+                return unchanged
+            }
+        }
 
         onEvent(AgentEvent.CompactionStarted(currentTokens))
         val originalOutputLimit = aiProvider.maxOutputTokens
         val markerTimestamp = if (sessionId != null) messagePersistenceUseCase.nextTimestamp() else null
         val summaryTimestamp = if (sessionId != null) messagePersistenceUseCase.nextTimestamp() else null
         try {
-            var splitIndex = CompactionText.selectTailStartIndex(messages, inputBudget)
-            if (force && splitIndex <= 0) splitIndex = messages.lastIndex
-            splitIndex = CompactionText.adjustSplitIndex(messages, splitIndex)
+            val expectedHistory = sessionId?.let { agentMessageDao.getCompactionCandidates(it) }
+            val persistedIds = expectedHistory.orEmpty().mapTo(HashSet()) { it.id }
+            if (expectedHistory != null) {
+                val summaryIds = expectedHistory.filter { it.isContextSummary }.mapTo(HashSet()) { it.id }
+                val lastPersisted = messages.indexOfLast { it.id in persistedIds }
+                check(lastPersisted >= 0) { "Retained history has no persisted timestamp anchor" }
+                // 回放可能为没有持久化标记的旧摘要补一个虚拟标记，它随摘要一起被覆盖。
+                val firstTransient = messages.indices.firstOrNull { index ->
+                    val message = messages[index]
+                    message.id !in persistedIds && !(message is AgentMessage.UserMessage &&
+                        message.content == CONTEXT_COMPACTION_MARKER &&
+                        messages.getOrNull(index + 1)?.id?.let(summaryIds::contains) == true)
+                }
+                val latestSafeSplit = minOf(firstTransient ?: lastPersisted, lastPersisted)
+                if (splitIndex > latestSafeSplit) splitIndex = CompactionText.adjustSplitIndex(messages, latestSafeSplit)
+            }
             check(splitIndex > 0) { "No compressible history before the retained tool unit" }
             val head = messages.take(splitIndex)
             val tail = messages.drop(splitIndex)
             val material = removeCompactionPairs(head)
             check(material.isNotEmpty()) { "No new history to summarize" }
-
-            val headIds = head.map { it.id }.filter { it.isNotBlank() }.distinct()
-            if (sessionId != null) {
-                check(headIds.isNotEmpty() && head.all { it.id.isNotBlank() }) { "History has no stable persistence IDs" }
-                val entities = agentMessageDao.getMessagesBySessionOnce(sessionId)
-                val persistedIds = entities.mapTo(HashSet()) { it.id }
-                check(headIds.all { it in persistedIds }) { "History persistence is not complete yet" }
-                val tailIds = tail.map { it.id }.toSet()
-                check(entities.any { it.id in tailIds }) { "Retained history has no persisted timestamp anchor" }
+            // 保留部分本身就放不进预算时，摘要再短也无济于事：先于摘要调用失败，省掉整串白跑的请求。
+            val retainedTokens = ContextTokenEstimator.estimate(systemPrompt, tail, tools)
+            check(retainedTokens < inputBudget) {
+                "Retained history and tool definitions already exceed the main model input budget"
             }
+            if (!force && currentTokens < inputBudget && retainedTokens >= threshold) return unchanged
 
+            val headIds = head.map { it.id }.filter { expectedHistory == null || it in persistedIds }.distinct()
             val summaryMetadata = modelMetadataService.resolve(aiProvider.providerId, inferProviderType(aiProvider), aiProvider.model)
             val summaryContext = summaryMetadata.contextTokens.takeIf { it > 0 } ?: ModelContextPolicy.DEFAULT_CONTEXT_TOKENS
             val outputLimit = minOf(
@@ -143,7 +169,7 @@ class ContextCompactor @Inject constructor(
                 val chunk = cursor.next(available)
                 val request = listOf(AgentMessage.UserMessage(content = instruction + "\n\n<history-material block=\"${++block}\">\n" + chunk + "\n</history-material>"))
                 check(CompactionText.estimateRequest(SUMMARY_SYSTEM, emptyList(), request) <= summaryBudget) { "Summary block exceeds the input budget" }
-                summary = summarize(aiProvider, sessionId, request)
+                summary = summarize(aiProvider, sessionId, request, persistence)
             }
             check(!summary.isNullOrBlank()) { "Summary is empty" }
             val markerId = UUID.randomUUID().toString()
@@ -152,7 +178,7 @@ class ContextCompactor @Inject constructor(
                 AgentMessage.UserMessage(id = markerId, content = CONTEXT_COMPACTION_MARKER),
                 AgentMessage.AssistantMessage(id = summaryId, content = summary)
             ) + tail
-            val compactedTokens = CompactionText.estimateRequest(systemPrompt, tools, compacted)
+            val compactedTokens = ContextTokenEstimator.estimate(systemPrompt, compacted, tools)
             // 摘要由模型生成，长度不受控：短历史里摘要可能比被替换的原消息更长，压缩没有收益。
             // 这不是失败，只是不该落库，静默保留原历史。
             if (compactedTokens >= estimatedTokens) {
@@ -163,6 +189,7 @@ class ContextCompactor @Inject constructor(
                 "Summary and retained history do not fit the main model input budget"
             }
             if (sessionId != null) {
+                currentCoroutineContext().ensureActive()
                 agentMessageDao.commitCompaction(
                     sessionId = sessionId,
                     headIds = headIds,
@@ -172,9 +199,12 @@ class ContextCompactor @Inject constructor(
                         AgentMessageEntity(id = summaryId, sessionId = sessionId, role = MessageRole.ASSISTANT.name,
                             content = summary, timestamp = requireNotNull(summaryTimestamp), isContextSummary = true)
                     ),
-                    summaryId = summaryId
+                    summaryId = summaryId,
+                    expectedHistory = requireNotNull(expectedHistory)
                 )
                 messagePersistenceUseCase.invalidateHistory(sessionId)
+            } else if (persistence != null) {
+                persistence.publishTransientInstruction(summaryId, summary)
             }
             FileLogger.i(TAG, "上下文压缩完成：$block 块，$estimatedTokens → $compactedTokens tokens")
             return CompactionResult(compacted, compacted = true)
@@ -190,7 +220,12 @@ class ContextCompactor @Inject constructor(
         }
     }
 
-    private suspend fun summarize(provider: AIProvider, sessionId: String?, messages: List<AgentMessage>): String {
+    private suspend fun summarize(
+        provider: AIProvider,
+        sessionId: String?,
+        messages: List<AgentMessage>,
+        persistence: TurnPersistence?
+    ): String {
         val startElapsed = SystemClock.elapsedRealtime()
         val startWall = System.currentTimeMillis()
         var response: AIResponse? = null
@@ -207,21 +242,56 @@ class ContextCompactor @Inject constructor(
             throw e
         } finally {
             withContext(NonCancellable) {
-                try {
+                val status = if (error == null) "success" else "error"
+                val resolution = ContextTokenEstimator.resolveUsage(
+                    reported = response,
+                    status = status,
+                    hasOutputContent = !response?.content.isNullOrEmpty() ||
+                        !response?.reasoning.isNullOrEmpty() ||
+                        response?.toolCalls?.isNotEmpty() == true,
+                    estimateInput = { ContextTokenEstimator.estimateRequest(SUMMARY_SYSTEM, messages, emptyList(), provider.model) },
+                    estimateOutput = {
+                        ContextTokenEstimator.estimateAssistantOutput(
+                            response?.content.orEmpty(),
+                            response?.reasoning.orEmpty(),
+                            response?.toolCalls.orEmpty(),
+                            provider.model
+                        )
+                    }
+                )
+                val stats = LlmCallStats(
+                    providerId = provider.providerId.ifBlank { null },
+                    model = provider.model,
+                    kind = "compaction",
+                    inputTokens = resolution.inputTokens,
+                    outputTokens = resolution.outputTokens,
+                    cachedInputTokens = response?.cachedInputTokens ?: 0,
+                    durationMillis = (SystemClock.elapsedRealtime() - startElapsed).toInt(),
+                    status = status,
+                    errorMessage = error,
+                    stopReason = response?.stopReason,
+                    createdAt = startWall,
+                    tokensEstimated = resolution.estimated
+                )
+                if (persistence != null) {
+                    runCatching { persistence.recordLlmCall(stats) }
+                        .onFailure { FileLogger.e(TAG, "记录压缩调用统计失败", it) }
+                } else try {
                     llmCallRecordDao.insert(LlmCallRecordEntity(
                         sessionId = sessionId,
                         providerId = provider.providerId.ifBlank { null },
                         model = provider.model,
                         kind = "compaction",
-                        inputTokens = response?.inputTokens ?: 0,
-                        outputTokens = response?.outputTokens ?: 0,
+                        inputTokens = resolution.inputTokens,
+                        outputTokens = resolution.outputTokens,
                         cachedInputTokens = response?.cachedInputTokens ?: 0,
                         cacheCreationTokens = response?.cacheCreationTokens ?: 0,
                         ttfbMillis = null,
                         durationMillis = (SystemClock.elapsedRealtime() - startElapsed).toInt(),
-                        status = if (error == null) "success" else "error",
+                        status = status,
                         errorMessage = error,
                         stopReason = response?.stopReason,
+                        tokensEstimated = resolution.estimated,
                         createdAt = startWall
                     ))
                 } catch (e: Exception) {
