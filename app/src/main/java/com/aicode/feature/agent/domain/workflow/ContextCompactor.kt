@@ -13,6 +13,7 @@ import com.aicode.feature.agent.domain.model.id
 import com.aicode.feature.agent.domain.prompt.SystemPromptProvider
 import com.aicode.feature.agent.domain.provider.AIProvider
 import com.aicode.feature.agent.domain.provider.AIResponse
+import com.aicode.feature.agent.domain.provider.AIStreamChunk
 import com.aicode.feature.agent.domain.session.MessagePersistenceUseCase
 import com.aicode.feature.agent.domain.tool.AgentTool
 import com.aicode.feature.agent.presentation.MessageRole
@@ -26,6 +27,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.filterIsInstance
+import kotlinx.coroutines.flow.lastOrNull
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -220,6 +223,16 @@ class ContextCompactor @Inject constructor(
         }
     }
 
+    private suspend fun completeSummaryStream(
+        provider: AIProvider,
+        messages: List<AgentMessage>
+    ): AIResponse = provider.completeStream(
+        systemPrompt = SUMMARY_SYSTEM,
+        messages = messages,
+        tools = emptyList()
+    ).filterIsInstance<AIStreamChunk.Final>().lastOrNull()?.response
+        ?: error("summary stream ended without a final response")
+
     private suspend fun summarize(
         provider: AIProvider,
         sessionId: String?,
@@ -231,7 +244,8 @@ class ContextCompactor @Inject constructor(
         var response: AIResponse? = null
         var error: String? = null
         try {
-            val result = provider.complete(systemPrompt = SUMMARY_SYSTEM, messages = messages, tools = emptyList())
+            // 部分兼容网关拒绝非流式请求，而聊天主链路本来就走流式；摘要复用同一流式路径避免被上游拒绝。
+            val result = completeSummaryStream(provider, messages)
             response = result
             check(result.content.isNotBlank() && !result.isAborted && !result.isTruncated && result.toolCalls.isEmpty()) {
                 "Incomplete summary response: ${result.stopReason ?: "empty or tool response"}"

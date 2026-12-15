@@ -665,7 +665,13 @@
     <string name="agent_tool_executing">%1$s 执行中…</string>
     <string name="agent_stop_refusal">模型基于内容安全策略拒绝了本次回答。</string>
     <string name="agent_stop_context_exceeded">本次输入超出模型上下文窗口，请先压缩上下文或新建会话。</string>    <string name="agent_context_no_compaction">当前上下文无需压缩（消息过少）</string>
+    <string name="agent_compaction_busy">当前会话有任务正在执行，结束后才能压缩上下文</string>
     <string name="agent_compaction_failed">压缩失败：%1$s</string>
+    <string name="context_usage_card_threshold">达到 %1$d%% 时自动压缩上下文</string>
+    <string name="context_usage_card_estimated">数值为估算；达到 %1$d%% 时自动压缩上下文</string>
+    <string name="context_usage_card_compact">立即压缩</string>
+    <string name="context_usage_card_compacting">正在压缩…</string>
+    <string name="context_usage_card_open">查看上下文用量</string>
     <string name="agent_model_not_selected">未选择</string>
     <!-- About -->
     <string name="about_version">版本</string>

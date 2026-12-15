@@ -194,6 +194,8 @@ internal fun ChatInputBar(
     tokenProgress: Float = 0f,
     tokenEstimated: Boolean = false,
     tokenEstimatePending: Boolean = false,
+    /** 点用量圆环打开上下文占用卡片。 */
+    onShowContextUsage: (() -> Unit)? = null,
     dashboardState: ProviderDashboardState = ProviderDashboardState.Idle,
     onRefreshDashboard: () -> Unit = {},
     onRefreshDashboardByButton: () -> Unit = {},
@@ -653,7 +655,17 @@ internal fun ChatInputBar(
                         contentDescription = stringResource(R.string.chat_add_attachment),
                         onClick = { showAttachmentSheet = true }
                     )
-                    SendButton(canSend = canSend, hasContent = hasContent, isBusy = isBusy, tokenProgress = tokenProgress, tokenEstimated = tokenEstimated, tokenEstimatePending = tokenEstimatePending, onSend = onSend, onStop = onStop)
+                    SendButton(
+                        canSend = canSend,
+                        hasContent = hasContent,
+                        isBusy = isBusy,
+                        tokenProgress = tokenProgress,
+                        tokenEstimated = tokenEstimated,
+                        tokenEstimatePending = tokenEstimatePending,
+                        onSend = onSend,
+                        onStop = onStop,
+                        onShowContextUsage = onShowContextUsage
+                    )
                 }
             }
         }
@@ -828,7 +840,9 @@ internal fun SendButton(
     tokenEstimated: Boolean,
     tokenEstimatePending: Boolean,
     onSend: () -> Unit,
-    onStop: () -> Unit
+    onStop: () -> Unit,
+    /** 点用量圆环时打开上下文占用卡片；为 null 时不响应点击。 */
+    onShowContextUsage: (() -> Unit)? = null
 ) {
     // AI 工作中：输入框为空显示停止按钮；有内容显示橙色发送（消息排队发送）；空闲时按常规发送按钮
     val showStop = isBusy && !hasContent
@@ -866,9 +880,20 @@ internal fun SendButton(
                 if (tokenEstimated) R.string.chat_context_usage_estimated else R.string.chat_context_usage,
                 (clampedProgress * 100).toInt()
             )
+            val openUsageLabel = stringResource(R.string.context_usage_card_open)
             Canvas(
                 modifier = Modifier
                     .size(44.dp)
+                    .then(
+                        if (onShowContextUsage != null) {
+                            Modifier.clickable(
+                                onClickLabel = openUsageLabel,
+                                onClick = onShowContextUsage
+                            )
+                        } else {
+                            Modifier
+                        }
+                    )
                     // 上下文用量只靠这圈弧表达，给读屏补上百分比。
                     .semantics { contentDescription = usageLabel }
             ) {

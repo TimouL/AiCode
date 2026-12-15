@@ -1693,6 +1693,10 @@ class AIAgentViewModel @Inject constructor(
     val autoExpandReasoning: StateFlow<Boolean> = generalSettingsRepository.autoExpandReasoningFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, true)
 
+    /** 自动压缩上下文的触发阈值百分比，供上下文占用详情卡实时展示。 */
+    val compactionThresholdPercent: StateFlow<Int> = generalSettingsRepository.compactionThresholdPercentFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, GeneralSettingsRepository.DEFAULT_COMPACTION_THRESHOLD_PERCENT)
+
     /** 当前会话绑定的 providerId/model（null 表示未绑定，回退全局 active provider）。 */
     val currentSessionProviderModel: StateFlow<Pair<String?, String?>> = currentSessionState
         .map { session ->
@@ -2562,6 +2566,15 @@ class AIAgentViewModel @Inject constructor(
     /** /compress —— 手动触发当前会话的上下文压缩。 */
     override fun compactCurrentSession() {
         val sid = _currentSessionId.value ?: return
+        if (agentRunManager.isSessionRunning(sid)) {
+            // 与 /compress 保持一致：忙时排队到本轮结束；直接调 compactSession 会被 startCommand 拒绝。
+            enqueueAgentRequest(
+                request = "/compress",
+                projectRoot = _currentWorkspace.value,
+                targetSessionId = sid
+            )
+            return
+        }
         agentRunManager.compactSession(sid)
     }
 

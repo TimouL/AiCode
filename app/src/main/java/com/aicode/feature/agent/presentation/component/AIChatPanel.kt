@@ -415,6 +415,9 @@ fun AIChatPanel(
     val contextUsage = rewindUsage ?: contextUsages[currentSessionId]?.takeIf {
         it.inputTokens > 0 || sessionLastInputTokens > 0 || isBusy
     }
+    val compactionThresholdPercent by viewModel.compactionThresholdPercent.collectAsStateWithLifecycle()
+    // 点发送按钮那圈用量弧时打开的上下文占用卡片。
+    var showContextUsageCard by remember { mutableStateOf(false) }
     // 拆块 + 工具分组：超长助手消息展开成多条有界 item（单条滚动轴、外观连续），
     // 连续的工具调用折成一个「N 次工具调用」分组；chatItems 的顺序即 LazyColumn item 顺序。
     // 提到这里（而不是 LazyColumn 分支内）是因为 isFarFromBottom 的「布局是否对应当前消息」判定
@@ -1638,6 +1641,7 @@ fun AIChatPanel(
                 },
                 tokenEstimatePending = rewindContextUsage is RewindContextUsage.Calculating,
                 tokenEstimated = contextUsage?.estimated ?: false,
+                onShowContextUsage = { showContextUsageCard = true },
                 tokenProgress = run {
                     val contextLimit = contextUsage?.inputBudget?.takeIf { it > 0 } ?: activeModelMetadata?.let {
                         com.aicode.feature.settings.domain.model.ModelContextPolicy.effectiveInputBudget(it)
@@ -1657,6 +1661,29 @@ fun AIChatPanel(
                     .onboardingTarget(OnboardingStep.SEND_MESSAGE)
             )
             } // 悬浮层结束
+
+            // 上下文占用卡片：点发送按钮外圈用量弧弹出，使用居中 Dialog 避免小锚点溢出屏幕。
+            if (showContextUsageCard) {
+                val budget = contextUsage?.inputBudget?.takeIf { it > 0 } ?: activeModelMetadata?.let {
+                    com.aicode.feature.settings.domain.model.ModelContextPolicy.effectiveInputBudget(it)
+                } ?: 0
+                val used = contextUsage?.inputTokens ?: sessionLastInputTokens
+                androidx.compose.ui.window.Dialog(onDismissRequest = { showContextUsageCard = false }) {
+                    ContextUsageCard(
+                        inputTokens = used,
+                        contextBudget = budget,
+                        contextWindow = activeModelMetadata?.contextTokens ?: 0,
+                        estimated = contextUsage?.estimated ?: true,
+                        thresholdPercent = compactionThresholdPercent,
+                        compacting = isCompacting,
+                        canCompact = budget > 0 && !isCompacting,
+                        onCompact = {
+                            showContextUsageCard = false
+                            viewModel.compactCurrentSession()
+                        }
+                    )
+                }
+            }
 
             // 悬浮授权弹窗：独立于底栏排版流，悬浮于输入框上方，避免撑大底栏高度导致消息列表被顶上去。
             // 用户上下滑动消息列表时跟随透明弱化，不遮挡阅读视线。

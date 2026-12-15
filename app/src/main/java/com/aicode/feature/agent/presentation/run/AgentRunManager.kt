@@ -992,7 +992,14 @@ class AgentRunManager @Inject constructor(
                     finishCommand(sessionId, cancelled, followUp = null, owner = requireNotNull(coroutineContext[Job]))
                 }
             }
-            startCommand(sessionId, job)
+            // 同会话在跑另一轮时 startCommand 会取消任务并返回 false；把原因写进对话，避免按钮看似无反应。
+            if (!startCommand(sessionId, job)) {
+                messagePersistenceUseCase.persist(
+                    sessionId = sessionId,
+                    role = MessageRole.ASSISTANT,
+                    content = context.getString(R.string.agent_compaction_busy)
+                )
+            }
         }
     }
 
