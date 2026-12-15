@@ -1,5 +1,6 @@
 package com.aicode.feature.plugin.presentation
 
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -52,6 +53,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -159,6 +161,18 @@ internal fun PluginsSection(
     var searchQuery by rememberSaveable { mutableStateOf("") }
     val storeViewModel: PluginStoreViewModel = hiltViewModel()
     val storeState by storeViewModel.state.collectAsStateWithLifecycle()
+    // 预览结果与错误提示放在已安装/商店两页共同作用域，确保在已安装页直接点版本升级也能消费预览并反馈失败。
+    LaunchedEffect(storeState.preview) {
+        storeState.preview?.let { preview ->
+            onShowStorePreview(preview)
+            storeViewModel.consumePreview()
+        }
+    }
+    val context = LocalContext.current
+    val installErrorText = storeState.error?.let { storeErrorMessage(it) }
+    LaunchedEffect(installErrorText) {
+        installErrorText?.let { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }
+    }
     val pageCount = if (devMode) 3 else 2
     val installedListState = rememberLazyListState()
     val devListState = rememberLazyListState()
@@ -208,7 +222,8 @@ internal fun PluginsSection(
                             storeViewModel.refresh()
                         },
                         onOpenDetail = onOpenDetail,
-                        onToggleEnabled = onToggleEnabled
+                        onToggleEnabled = onToggleEnabled,
+                        onUpdate = { item -> storeViewModel.install(item, confirmedUnofficial = item.official) }
                     )
                     pageCount == 3 && page == 1 -> DevPluginsPage(
                         projects = devProjects,
@@ -221,7 +236,6 @@ internal fun PluginsSection(
                         onSetEnabled = onSetDevEnabled
                     )
                     else -> PluginStorePage(
-                        onShowPreview = onShowStorePreview,
                         onOpenDetail = onOpenStoreDetail,
                         viewModel = storeViewModel
                     )
@@ -258,7 +272,8 @@ private fun InstalledPluginsPage(
     refreshing: Boolean,
     onRefresh: () -> Unit,
     onOpenDetail: (InstalledPlugin) -> Unit,
-    onToggleEnabled: (InstalledPlugin, Boolean) -> Unit
+    onToggleEnabled: (InstalledPlugin, Boolean) -> Unit,
+    onUpdate: (PluginStoreItem) -> Unit
 ) {
     var selectedFilter by rememberSaveable { mutableStateOf(InstalledPluginFilter.ALL) }
     val filteredPlugins = remember(plugins, searchQuery, selectedFilter, languageTag) {
@@ -332,10 +347,12 @@ private fun InstalledPluginsPage(
                     contentType = { _, _ -> "plugin-row" }
                 ) { _, plugin ->
                     LazyGroupItem {
+                        val updateItem = updates[plugin.id]
                         PluginRow(
                             plugin = plugin,
                             languageTag = languageTag,
-                            update = updates[plugin.id],
+                            update = updateItem,
+                            onUpdate = updateItem?.let { item -> { onUpdate(item) } },
                             onToggleEnabled = { onToggleEnabled(plugin, it) },
                             onClick = { onOpenDetail(plugin) }
                         )
@@ -385,12 +402,10 @@ private fun InstalledPluginFilterRow(
 
 @Composable
 private fun PluginStorePage(
-    onShowPreview: (PluginStorePreview) -> Unit,
     onOpenDetail: (PluginStoreItem) -> Unit,
     viewModel: PluginStoreViewModel
 ) {
     PluginStoreSection(
-        onShowPreview = onShowPreview,
         onOpenDetail = onOpenDetail,
         viewModel = viewModel
     )
@@ -594,6 +609,7 @@ private fun PluginRow(
     plugin: InstalledPlugin,
     languageTag: String,
     update: PluginStoreItem?,
+    onUpdate: (() -> Unit)? = null,
     onToggleEnabled: (Boolean) -> Unit,
     onClick: () -> Unit
 ) {
@@ -651,7 +667,15 @@ private fun PluginRow(
                         ),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary,
-                        maxLines = 1
+                        maxLines = 1,
+                        modifier = if (onUpdate != null) {
+                            Modifier
+                                .clip(RoundedCornerShape(Radius.sm))
+                                .clickable(onClick = onUpdate)
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                        } else {
+                            Modifier
+                        }
                     )
                 }
             }

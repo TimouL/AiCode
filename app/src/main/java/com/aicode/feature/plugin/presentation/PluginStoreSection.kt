@@ -119,7 +119,6 @@ private enum class StoreQuickFilter { OFFICIAL, UPDATABLE, TRENDING }
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun PluginStoreSection(
-    onShowPreview: (PluginStorePreview) -> Unit,
     onOpenDetail: (PluginStoreItem) -> Unit,
     viewModel: PluginStoreViewModel = hiltViewModel()
 ) {
@@ -131,12 +130,6 @@ internal fun PluginStoreSection(
     var selectedTag by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedQuickFilter by rememberSaveable { mutableStateOf<StoreQuickFilter?>(null) }
 
-    LaunchedEffect(state.preview) {
-        state.preview?.let { preview ->
-            onShowPreview(preview)
-            viewModel.consumePreview()
-        }
-    }
     LaunchedEffect(viewModel) {
         viewModel.refreshResult.collect { failed ->
             val message = if (failed > 0) {
@@ -499,6 +492,15 @@ private fun StorePluginRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false)
                 )
+                if (item.installedVersion != null) {
+                    Text(
+                        text = stringResource(R.string.plugins_store_installed),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                        maxLines = 1,
+                        modifier = Modifier.padding(start = Spacing.xs)
+                    )
+                }
                 when (rankSlot) {
                     PluginStoreRankSlot.TREND -> McpPill(
                         text = stringResource(R.string.plugins_store_badge_trend),
@@ -1427,7 +1429,7 @@ private fun StoreErrorState(
 }
 
 @Composable
-private fun storeErrorMessage(error: PluginStoreError): String = when (error.code) {
+internal fun storeErrorMessage(error: PluginStoreError): String = when (error.code) {
     PluginStoreErrorCode.NETWORK -> stringResource(R.string.plugins_store_error_network)
     PluginStoreErrorCode.INVALID_INDEX -> stringResource(R.string.plugins_store_error_invalid)
     PluginStoreErrorCode.NO_COMPATIBLE_RELEASE -> stringResource(R.string.plugins_store_error_no_release)

@@ -133,6 +133,12 @@ class PluginIndexClient @Inject constructor(
         // 慢速镜像可能耗时超过一分钟；readTimeout 仍会中断长时间无数据的连接。
         .callTimeout(0, java.util.concurrent.TimeUnit.MILLISECONDS)
         .build()
+    private val directReleaseResolver = PluginReleaseDirectResolver(
+        http = http,
+        assetName = ::assetName,
+        assetVersion = ::assetVersion,
+        resolveUrl = ::accelerated
+    )
 
     private val cacheRoot = File(context.filesDir, "plugin-index-cache")
     private val logoCacheRoot = File(context.cacheDir, "plugin-store-icons")
@@ -285,11 +291,23 @@ class PluginIndexClient @Inject constructor(
 
     /**
      * 解析插件对应的 Release 资产。
-     * version 为空时取 latest Release 中 `{id}_*.zip` 的最高版本；有 version 时精确查找 `{id}_{version}.zip`。
+     * 优先通过公开 releases.atom + 下载直链解析（不消耗 GitHub 匿名 API 60次/小时配额），
+     * 失败时回退到 GitHub API。
      */
     suspend fun resolveRelease(plugin: PluginIndexPlugin): PluginReleaseAsset = withContext(Dispatchers.IO) {
         val (owner, repo) = parseGitHubRepo(plugin.repository)
             ?: throw NoMatchingReleaseException("不是 GitHub 仓库: ${plugin.repository}")
+        val direct = runCatching { directReleaseResolver.resolve(owner, repo, plugin) }
+        direct.getOrNull()?.let { return@withContext it }
+        runCatching { resolveReleaseViaApi(owner, repo, plugin) }
+            .getOrElse { throw direct.exceptionOrNull() ?: it }
+    }
+
+    private suspend fun resolveReleaseViaApi(
+        owner: String,
+        repo: String,
+        plugin: PluginIndexPlugin
+    ): PluginReleaseAsset = withContext(Dispatchers.IO) {
         val expectedName = plugin.version?.let { assetName(plugin.id, it) }
         val releases = if (plugin.version == null) {
             listOf(apiGet<GitHubRelease>("$GITHUB_API/repos/$owner/$repo/releases/latest"))
