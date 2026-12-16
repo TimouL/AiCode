@@ -214,7 +214,7 @@ class StatefulAgentWorkflowTest {
             flowOf(AIStreamChunk.Final(AIResponse("", toolCalls = listOf(ToolCall("call", "writeFile", emptyMap()))))),
             flowOf(AIStreamChunk.Final(AIResponse("done")))
         )
-        val events = collectEvents(context.copy(sessionId = "session"))
+        val events = collectEvents(context.copy(sessionId = "session", isSubagentSession = true))
         assertTrue(events.filterIsInstance<AgentEvent.ToolCallFinished>().single().isError)
         io.mockk.coVerify(exactly = 1) { policy.evaluate(tool, "writeFile", finalArgs, any()) }
         io.mockk.coVerify(exactly = 1) { hooks.executeDelegatedTool(any(), any(), "call", "writeFile", finalArgs, any()) }
@@ -738,7 +738,10 @@ class StatefulAgentWorkflowTest {
             "action" to kotlinx.serialization.json.JsonPrimitive("exit"),
             "reason" to kotlinx.serialization.json.JsonPrimitive("ready")
         )
-        val bashArgs = mapOf("command" to kotlinx.serialization.json.JsonPrimitive("ls"))
+        val bashArgs = mapOf(
+            "command" to kotlinx.serialization.json.JsonPrimitive("ls"),
+            "direct" to kotlinx.serialization.json.JsonPrimitive(true)
+        )
         every { provider.completeStream(any(), any(), any(), any(), any(), any()) } returnsMany listOf(
             flowOf(AIStreamChunk.Final(AIResponse("", toolCalls = listOf(ToolCall("c1", "planMode", exitArgs))))),
             flowOf(AIStreamChunk.Final(AIResponse("", toolCalls = listOf(ToolCall("c2", "Bash", bashArgs))))),
@@ -797,7 +800,10 @@ class StatefulAgentWorkflowTest {
                 emptyList()
             )
 
-        val bashArgs = mapOf("command" to kotlinx.serialization.json.JsonPrimitive("ls"))
+        val bashArgs = mapOf(
+            "command" to kotlinx.serialization.json.JsonPrimitive("ls"),
+            "direct" to kotlinx.serialization.json.JsonPrimitive(true)
+        )
         every { provider.completeStream(any(), any(), any(), any(), any(), any()) } returnsMany listOf(
             flowOf(AIStreamChunk.Final(AIResponse("", toolCalls = listOf(ToolCall("c1", "Bash", bashArgs))))),
             flowOf(AIStreamChunk.Final(AIResponse("done")))
@@ -875,7 +881,10 @@ class StatefulAgentWorkflowTest {
             "action" to kotlinx.serialization.json.JsonPrimitive("exit"),
             "reason" to kotlinx.serialization.json.JsonPrimitive("ready")
         )
-        val bashArgs = mapOf("command" to kotlinx.serialization.json.JsonPrimitive("ls"))
+        val bashArgs = mapOf(
+            "command" to kotlinx.serialization.json.JsonPrimitive("ls"),
+            "direct" to kotlinx.serialization.json.JsonPrimitive(true)
+        )
         every { provider.completeStream(any(), any(), any(), any(), any(), any()) } returnsMany listOf(
             flowOf(AIStreamChunk.Final(AIResponse("", toolCalls = listOf(ToolCall("c1", "planMode", enterArgs))))),
             flowOf(AIStreamChunk.Final(AIResponse("", toolCalls = listOf(ToolCall("c2", "planMode", exitArgs))))),
@@ -915,5 +924,70 @@ class StatefulAgentWorkflowTest {
             observations.modeChanged("sess-1", "PLAN", "AUTO", "agent", any())
         }
         io.mockk.verify(exactly = 1) { observations.modeChanged("sess-1", "PLAN", "AUTO", "agent", any()) }
+    }
+
+    @Test
+    fun dispatchGate_interceptsFirstWriteOnceThenAllowsNextCall() = runTest {
+        every { prompts.resolvePrompt(any()) } returns ""
+        every { outputStore.process(any(), any(), any()) } answers { thirdArg() }
+        every { eventInjector.inject(any(), any()) } answers { firstArg() }
+        coEvery { hooks.beforeToolCall(any(), any(), any(), any(), any(), any(), any(), any()) } returns
+            com.aicode.feature.plugin.runtime.ToolBeforeHookResult()
+
+        val bashTool = mockk<com.aicode.feature.agent.domain.tool.AgentTool>(relaxed = true)
+        every { bashTool.name } returns "Bash"
+        coEvery { bashTool.executeWithContext(any(), any()) } returns
+            com.aicode.feature.agent.domain.tool.ToolResult.Success(kotlinx.serialization.json.JsonPrimitive("ok"))
+        every { tools.getTool("Bash") } returns bashTool
+        coEvery { policy.evaluate(bashTool, "Bash", any(), any()) } returns
+            com.aicode.feature.agent.domain.permission.ToolPermissionPolicyEngine.EvalResult(
+                com.aicode.feature.agent.domain.permission.ToolPermissionPolicyEngine.Verdict.ALLOW,
+                emptyList()
+            )
+
+        val plainBash = mapOf("command" to kotlinx.serialization.json.JsonPrimitive("echo 1"))
+        every { provider.completeStream(any(), any(), any(), any(), any(), any()) } returnsMany listOf(
+            flowOf(AIStreamChunk.Final(AIResponse("", toolCalls = listOf(ToolCall("c1", "Bash", plainBash))))),
+            flowOf(AIStreamChunk.Final(AIResponse("", toolCalls = listOf(ToolCall("c2", "Bash", plainBash))))),
+            flowOf(AIStreamChunk.Final(AIResponse("done")))
+        )
+
+        val events = collectEvents(context.copy(sessionId = "sess-gate", isSubagentSession = false))
+        val finished = events.filterIsInstance<AgentEvent.ToolCallFinished>()
+        assertEquals(2, finished.size)
+        assertTrue(finished[0].isError)
+        assertTrue(finished[0].result.contains("DISPATCH_GATE"))
+        assertTrue(!finished[1].isError)
+    }
+
+    @Test
+    fun dispatchGate_skipsWhenSubagentSession() = runTest {
+        every { prompts.resolvePrompt(any()) } returns ""
+        every { outputStore.process(any(), any(), any()) } answers { thirdArg() }
+        every { eventInjector.inject(any(), any()) } answers { firstArg() }
+        coEvery { hooks.beforeToolCall(any(), any(), any(), any(), any(), any(), any(), any()) } returns
+            com.aicode.feature.plugin.runtime.ToolBeforeHookResult()
+
+        val bashTool = mockk<com.aicode.feature.agent.domain.tool.AgentTool>(relaxed = true)
+        every { bashTool.name } returns "Bash"
+        coEvery { bashTool.executeWithContext(any(), any()) } returns
+            com.aicode.feature.agent.domain.tool.ToolResult.Success(kotlinx.serialization.json.JsonPrimitive("ok"))
+        every { tools.getTool("Bash") } returns bashTool
+        coEvery { policy.evaluate(bashTool, "Bash", any(), any()) } returns
+            com.aicode.feature.agent.domain.permission.ToolPermissionPolicyEngine.EvalResult(
+                com.aicode.feature.agent.domain.permission.ToolPermissionPolicyEngine.Verdict.ALLOW,
+                emptyList()
+            )
+
+        val plainBash = mapOf("command" to kotlinx.serialization.json.JsonPrimitive("echo 1"))
+        every { provider.completeStream(any(), any(), any(), any(), any(), any()) } returnsMany listOf(
+            flowOf(AIStreamChunk.Final(AIResponse("", toolCalls = listOf(ToolCall("c1", "Bash", plainBash))))),
+            flowOf(AIStreamChunk.Final(AIResponse("done")))
+        )
+
+        val events = collectEvents(context.copy(sessionId = "sub-1", isSubagentSession = true))
+        val finished = events.filterIsInstance<AgentEvent.ToolCallFinished>()
+        assertEquals(1, finished.size)
+        assertTrue(!finished[0].isError)
     }
 }

@@ -1588,6 +1588,9 @@ fun AIChatPanel(
                 }
             }
 
+            val backgroundTasks by viewModel.runningBackgroundTasks.collectAsStateWithLifecycle()
+            BackgroundTasksBanner(backgroundTasks = backgroundTasks)
+
             ChatInputBar(
                 value = inputText,
                 onValueChange = viewModel::updateInputDraft,

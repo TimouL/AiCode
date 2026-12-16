@@ -89,11 +89,13 @@ import com.aicode.feature.plugin.runtime.ExternalSessionWatchState
 import com.aicode.feature.plugin.runtime.PendingExternalQuestion
 import com.aicode.feature.plugin.runtime.PluginObservationEvents
 import com.aicode.feature.plugin.runtime.PluginProcessException
+import com.aicode.feature.terminal.domain.RunState
 import com.aicode.feature.terminal.domain.TabFinishedEvent
 import com.aicode.feature.terminal.domain.TerminalKeepaliveService
 import com.aicode.feature.terminal.domain.RemoteTerminalSessionManager
 import com.aicode.feature.terminal.domain.TerminalSessionManager
 import com.aicode.feature.terminal.domain.TerminalSessionProvider
+import com.aicode.feature.terminal.domain.TerminalTab
 import com.aicode.feature.terminal.domain.takeTailLines
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import com.aicode.feature.workspace.domain.FileAccessProvider
@@ -1669,8 +1671,21 @@ class AIAgentViewModel @Inject constructor(
         }
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
-    val currentSessionMode: StateFlow<AgentMode> = currentSessionState.map { it?.mode ?: AgentMode.BUILD }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, AgentMode.BUILD)
+    val currentSessionMode: StateFlow<AgentMode> = currentSessionState.map { it?.mode ?: AgentMode.AUTO }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, AgentMode.AUTO)
+
+    /**
+     * 运行中的后台终端任务，供会话界面展示。
+     *
+     * AI 回合结束后 [AgentUIState] 回到 Idle，但后台任务仍在跑；不单独暴露这层状态，
+     * 界面就显示成完全空闲，用户看不到后台还有东西在运行。
+     */
+    val runningBackgroundTasks: StateFlow<List<TerminalTab>> =
+        // runState 是普通 var，改它不会让 tabs 这个 StateFlow 重新发射；必须并上 revision，
+        // 否则后台命令结束时提示条不会消失（界面一直显示「运行中」）。
+        combine(terminalSessionManager.tabs, terminalSessionManager.revision) { tabs, _ ->
+            tabs.filter { it.isBackground && it.runState is RunState.Running }
+        }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     /** 当前会话的持续目标（goal）快照；null 表示未设定目标。 */
     val currentSessionGoal: StateFlow<SessionGoalUi?> = currentSessionState
@@ -3496,7 +3511,7 @@ class AIAgentViewModel @Inject constructor(
             model = model,
             reasoningEffort = effort
         ).copy(
-            mode = modeSource?.mode ?: AgentMode.BUILD.name,
+            mode = modeSource?.mode ?: AgentMode.AUTO.name,
             modeBeforePlan = modeSource?.modeBeforePlan
         )
     }

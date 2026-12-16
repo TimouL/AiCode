@@ -657,12 +657,18 @@ class AgentRunManager @Inject constructor(
         }
     }
 
+    private fun hasActiveWork(): Boolean =
+        activeSessionIds().isNotEmpty() || terminalSessionManager.hasBackgroundTabs()
+
     private fun startWakeLockRenewal() {
         if (wakeLockRenewJob?.isActive == true) return
         wakeLockRenewJob = scope.launch {
             while (isActive) {
                 delay(KEEPALIVE_TIMEOUT_MS - WAKE_LOCK_RENEW_MARGIN_MS)
-                if (activeSessionIds().isEmpty()) break
+                if (!hasActiveWork()) {
+                    releaseKeepalive()
+                    break
+                }
                 runCatching { wakeLock.acquire(KEEPALIVE_TIMEOUT_MS) }
                     .onFailure { FileLogger.e(TAG, "renew wakeLock failed", it) }
             }
@@ -1245,8 +1251,8 @@ class AgentRunManager @Inject constructor(
         val workspaceRef = pluginObservations.captureWorkspaceRef()
         sessionUseCase.setGoal(sid, goalText, session.totalInputTokens, session.totalOutputTokens)
         if (runCatching { AgentMode.valueOf(session.mode) }.getOrNull() == AgentMode.PLAN) {
-            sessionUseCase.updateMode(sid, AgentMode.BUILD.name)?.let { previous ->
-                pluginObservations.modeChanged(sid, previous.name, AgentMode.BUILD.name, source = "goal", workspaceRef = workspaceRef)
+            sessionUseCase.updateMode(sid, AgentMode.AUTO.name)?.let { previous ->
+                pluginObservations.modeChanged(sid, previous.name, AgentMode.AUTO.name, source = "goal", workspaceRef = workspaceRef)
             }
         }
         persistGoalNotice(
@@ -1642,6 +1648,11 @@ class AgentRunManager @Inject constructor(
                 resultExcerpt = digest?.excerpt,
                 changedFiles = digest?.changedFiles.orEmpty()
             )
+            // 子代理任务结束后即清理会话：结果已随卡片与通知交付，留着只会让侧边栏堆满已完成条目。
+            // 先发通知再删库，保证父会话能拿到摘要；删除失败只记日志，不影响主流程。
+            runCatching { sessionUseCase.deleteSession(event.subSessionId) }
+                .onFailure { FileLogger.w(TAG, "子代理会话清理失败: ${event.subSessionId}", it) }
+            clearSessionRuntimeState(event.subSessionId)
         }
     }
 
@@ -1952,7 +1963,7 @@ class AgentRunManager @Inject constructor(
 
             val sessionEntity = sessionUseCase.getSessionById(sessionId)
             val sessionDomain = sessionEntity?.toDomain()
-            val mode = sessionDomain?.mode ?: AgentMode.BUILD
+            val mode = sessionDomain?.mode ?: AgentMode.AUTO
             val agentDefinition = resolveAgentDefinition(sessionEntity)
 
             val agentContext = AgentContext(
@@ -1972,6 +1983,7 @@ class AgentRunManager @Inject constructor(
                 reasoningEffort = sessionDomain?.reasoningEffort?.apiValue,
                 fastMode = sessionDomain?.fastMode ?: false,
                 agentDefinition = agentDefinition,
+                isSubagentSession = isSubSession,
                 browserWorkspaceToken = runContext.browserToken,
                 turn = WorkflowTurnContext(
                     runId = runToken.toString(),
@@ -2343,7 +2355,7 @@ class AgentRunManager @Inject constructor(
                 if (turnSucceeded) runCatching { maybeQueueGoalContinuation(sessionId, isGoalTurn, turnHadActivity) }
                 processNextInQueue(sessionId)
             }
-            if (activeSessionIds().isEmpty()) {
+            if (!hasActiveWork()) {
                 releaseKeepalive()
             }
         }
@@ -2695,7 +2707,7 @@ class AgentRunManager @Inject constructor(
                     ) {
                         setAgentState(externalSessionId, AgentUIState.Idle)
                     }
-                    if (activeSessionIds().isEmpty()) {
+                    if (!hasActiveWork()) {
                         releaseKeepalive()
                     }
                     withContext(NonCancellable) {
