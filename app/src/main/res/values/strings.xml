@@ -1504,6 +1504,14 @@
     <string name="git_no_files_changed">该提交无文件改动</string>
     <string name="git_loading_files">正在加载改动文件…</string>
     <string name="git_not_a_repo">当前工作区还不是 Git 仓库</string>
+    <string name="git_not_installed_title">当前环境尚未安装 Git</string>
+    <string name="git_not_installed_desc_local">本地容器未检测到 git 命令（可能尚未完成终端初始化或使用精简镜像），点击下方按钮即可一键安装并配置。</string>
+    <string name="git_not_installed_desc_remote">远程服务器未检测到 git 命令，请先在服务器上安装 Git（如 apt install git / apk add git），完成后点击重新检测。</string>
+    <string name="git_install_now">一键安装 Git</string>
+    <string name="git_recheck">重新检测</string>
+    <string name="git_installing_hint">正在安装 Git，请稍候…</string>
+    <string name="git_toast_install_success">Git 安装成功</string>
+    <string name="git_toast_install_failed">安装 Git 失败：%1$s</string>
     <string name="git_init_desc_primary">可在此初始化新仓库，开始版本管理</string>
     <string name="git_init_desc_secondary">若子目录已有 Git 仓库，也可直接选择使用</string>
     <string name="git_init_repo">初始化新仓库</string>

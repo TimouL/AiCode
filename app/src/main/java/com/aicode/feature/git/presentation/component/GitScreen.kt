@@ -205,6 +205,12 @@ fun GitScreen(
                 state.loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator()
                 }
+                state.gitMissing -> GitMissingState(
+                    isRemote = state.isRemote,
+                    installing = state.installingGit,
+                    onInstallGit = viewModel::installGit,
+                    onRetry = { viewModel.refresh() }
+                )
                 state.notARepo -> NotARepoState(
                     busy = state.busy,
                     onInit = viewModel::initRepo,
@@ -295,8 +301,8 @@ fun GitScreen(
         }
 
         // 底部渐变蒙版 + 悬浮 tab 组：内容可滚动到屏幕底部穿过 tab 栏，被渐变遮罩（同主页输入框）。
-        // 仅仓库态显示：加载中/非仓库态时 HorizontalPager 未组合，点击 tab 无内容可切换。
-        if (!state.loading && !state.notARepo) {
+        // 仅仓库态显示：加载中/缺 git/非仓库态时 HorizontalPager 未组合，点击 tab 无内容可切换。
+        if (!state.loading && !state.notARepo && !state.gitMissing) {
             FloatingTabBar(
                 pagerState = pagerState,
                 items = listOf(
@@ -541,6 +547,70 @@ private fun NotARepoState(
                 onClone(url)
             }
         )
+    }
+}
+
+/** 当前执行环境缺少 `git` 命令时的状态页：本地容器支持一键安装，远程环境指引手动安装并重新检测。 */
+@Composable
+private fun GitMissingState(
+    isRemote: Boolean,
+    installing: Boolean,
+    onInstallGit: () -> Unit,
+    onRetry: () -> Unit
+) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(Spacing.md),
+            modifier = Modifier.padding(horizontal = Spacing.lg)
+        ) {
+            Text(
+                stringResource(R.string.git_not_installed_title),
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                stringResource(
+                    if (isRemote) R.string.git_not_installed_desc_remote
+                    else R.string.git_not_installed_desc_local
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (installing) {
+                Spacer(Modifier.height(Spacing.sm))
+                CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                Text(
+                    stringResource(R.string.git_installing_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (!isRemote) {
+                        FilledTonalButton(onClick = onInstallGit) {
+                            Icon(FeatherIcons.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(Spacing.xs))
+                            Text(stringResource(R.string.git_install_now))
+                        }
+                        OutlinedButton(onClick = onRetry) {
+                            Icon(FeatherIcons.RefreshCw, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(Spacing.xs))
+                            Text(stringResource(R.string.git_recheck))
+                        }
+                    } else {
+                        FilledTonalButton(onClick = onRetry) {
+                            Icon(FeatherIcons.RefreshCw, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(Spacing.xs))
+                            Text(stringResource(R.string.git_recheck))
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

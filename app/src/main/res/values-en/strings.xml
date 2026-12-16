@@ -1505,6 +1505,14 @@
     <string name="git_no_files_changed">No files changed in this commit</string>
     <string name="git_loading_files">Loading changed files...</string>
     <string name="git_not_a_repo">Current workspace is not a Git repository yet</string>
+    <string name="git_not_installed_title">Git is not installed</string>
+    <string name="git_not_installed_desc_local">Git was not found in the local container (terminal provisioning may have been skipped or a minimal image is in use). Tap below to install and configure Git automatically.</string>
+    <string name="git_not_installed_desc_remote">Git was not found on the remote server. Install git on the server (e.g. apt install git / apk add git), then tap Recheck.</string>
+    <string name="git_install_now">Install Git</string>
+    <string name="git_recheck">Recheck</string>
+    <string name="git_installing_hint">Installing Git, please wait…</string>
+    <string name="git_toast_install_success">Git installed successfully</string>
+    <string name="git_toast_install_failed">Failed to install Git: %1$s</string>
     <string name="git_init_desc_primary">Initialize a new repository here to start version control</string>
     <string name="git_init_desc_secondary">Or pick an existing repository from a subdirectory</string>
     <string name="git_init_repo">Initialize New Repository</string>

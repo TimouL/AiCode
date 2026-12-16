@@ -76,6 +76,12 @@ class GitViewModel @Inject constructor(
     data class GitUiState(
         val loading: Boolean = true,
         val notARepo: Boolean = false,
+        /** 当前执行环境未安装 `git` 可执行文件（与「目录不是 Git 仓库」区分，避免误导初始化/克隆报错）。 */
+        val gitMissing: Boolean = false,
+        /** 当前是否处于远程执行环境（如远程 SSH），决定缺 git 时是否提供本地一键安装。 */
+        val isRemote: Boolean = false,
+        /** 正在本地容器内一键安装 Git。 */
+        val installingGit: Boolean = false,
         val status: GitStatus? = null,
         val branches: List<GitBranch> = emptyList(),
         val commits: List<GitCommit> = emptyList(),
@@ -224,16 +230,30 @@ class GitViewModel @Inject constructor(
         }
     }
 
-    fun refresh() {
+    fun refresh(clearToast: Boolean = true) {
         if (_state.value.busy) return
         // 容器未就绪时不执行 git 命令，直接提示用户去终端页完成初始化，避免误显示"非 Git 仓库"。
         repository.notReadyHint()?.let { hint ->
             _state.update { it.copy(loading = false, toast = hint) }
             return
         }
-        _state.update { it.copy(loading = true, toast = null) }
+        _state.update { it.copy(loading = true, toast = if (clearToast) null else it.toast) }
         viewModelScope.launch {
             try {
+                val isRemote = repository.isRemoteEnvironment()
+                if (!repository.isGitInstalled()) {
+                    _state.update {
+                        it.copy(
+                            loading = false,
+                            gitMissing = true,
+                            isRemote = isRemote,
+                            notARepo = false,
+                            repos = emptyList(),
+                            currentRepo = null
+                        )
+                    }
+                    return@launch
+                }
                 // 发现工作区里的 git 仓库（根 + 一层子目录），选中当前或默认仓库。
                 val repos = repository.discoverRepos()
                 val subdirs = repository.listSubdirectories()
@@ -243,13 +263,43 @@ class GitViewModel @Inject constructor(
                 val effectiveRepo = current?.takeIf { it in repos } ?: repos.firstOrNull()
                 repository.setRepoPath(effectiveRepo)
                 if (effectiveRepo == null) {
-                    _state.update { it.copy(loading = false, notARepo = true, repos = repos, subdirs = subdirs, workspaceRoot = workspaceRoot, currentRepo = null) }
+                    _state.update {
+                        it.copy(
+                            loading = false,
+                            gitMissing = false,
+                            isRemote = isRemote,
+                            notARepo = true,
+                            repos = repos,
+                            subdirs = subdirs,
+                            workspaceRoot = workspaceRoot,
+                            currentRepo = null
+                        )
+                    }
                     return@launch
                 }
                 val snap = loadSnapshot(includeIdentity = true)
                 val commits = snap.graph.toGitCommits()
                 _state.update {
-                    it.copy(loading = false, notARepo = false, status = snap.status, commits = commits, graph = snap.graph, hasRemote = snap.hasRemote, hasIdentity = snap.hasIdentity, untrackedDirFiles = snap.untrackedDirFiles, branchesLoaded = false, branchesLoading = false, branches = emptyList(), tags = emptyList(), repos = repos, subdirs = subdirs, workspaceRoot = workspaceRoot, currentRepo = effectiveRepo)
+                    it.copy(
+                        loading = false,
+                        gitMissing = false,
+                        isRemote = isRemote,
+                        notARepo = false,
+                        status = snap.status,
+                        commits = commits,
+                        graph = snap.graph,
+                        hasRemote = snap.hasRemote,
+                        hasIdentity = snap.hasIdentity,
+                        untrackedDirFiles = snap.untrackedDirFiles,
+                        branchesLoaded = false,
+                        branchesLoading = false,
+                        branches = emptyList(),
+                        tags = emptyList(),
+                        repos = repos,
+                        subdirs = subdirs,
+                        workspaceRoot = workspaceRoot,
+                        currentRepo = effectiveRepo
+                    )
                 }
                 // 页面已打开：后台拉取全量分支/标签，用户切到 BRANCHES tab 时无需再等。
                 loadBranches()
@@ -257,6 +307,41 @@ class GitViewModel @Inject constructor(
                 if (e is CancellationException) throw e
                 FileLogger.e(TAG, "刷新失败", e)
                 _state.update { it.copy(loading = false, toast = context.getString(R.string.git_toast_refresh_failed, e.message)) }
+            }
+        }
+    }
+
+    /** 在本地容器内一键安装 Git，成功后自动刷新进入仓库态/初始化态。 */
+    fun installGit() {
+        if (_state.value.busy) return
+        repository.notReadyHint()?.let { hint ->
+            _state.update { it.copy(toast = hint) }
+            return
+        }
+        _state.update { it.copy(busy = true, installingGit = true, toast = null) }
+        viewModelScope.launch {
+            try {
+                repository.installGit()
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        installingGit = false,
+                        gitMissing = false,
+                        toast = context.getString(R.string.git_toast_install_success)
+                    )
+                }
+                refresh(clearToast = false)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                FileLogger.e(TAG, "安装 Git 失败", e)
+                val reason = (e as? GitCommandFailureException)?.output ?: e.message.orEmpty()
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        installingGit = false,
+                        toast = context.getString(R.string.git_toast_install_failed, GitErrorMessage.friendly(reason))
+                    )
+                }
             }
         }
     }
@@ -271,21 +356,33 @@ class GitViewModel @Inject constructor(
         _state.update { it.copy(busy = true, toast = null) }
         viewModelScope.launch {
             val name = context.getString(nameRes)
+            var missingGit = false
             val msg = try {
                 action()
                 context.getString(R.string.git_toast_action_success, name)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 FileLogger.e(TAG, "${name}失败", e)
-                val reason = (e as? GitCommandFailureException)?.output ?: e.message
-                context.getString(R.string.git_toast_action_failed, name, GitErrorMessage.friendly(reason ?: ""))
+                val reason = (e as? GitCommandFailureException)?.output ?: e.message.orEmpty()
+                missingGit = GitErrorMessage.isGitNotFound(reason)
+                context.getString(R.string.git_toast_action_failed, name, GitErrorMessage.friendly(reason))
             }
             // 刷新以反映新状态；失败也刷新，让 UI 与仓库一致。
             try {
-                if (repository.isRepo()) {
+                if (missingGit) {
+                    _state.update {
+                        it.copy(
+                            busy = false,
+                            gitMissing = true,
+                            isRemote = repository.isRemoteEnvironment(),
+                            notARepo = false,
+                            toast = msg
+                        )
+                    }
+                } else if (repository.isRepo()) {
                     val snap = loadSnapshot(includeIdentity = false)
                     val commits = snap.graph.toGitCommits()
-                    _state.update { it.copy(busy = false, status = snap.status, commits = commits, graph = snap.graph, hasRemote = snap.hasRemote, untrackedDirFiles = snap.untrackedDirFiles, notARepo = false, toast = msg) }
+                    _state.update { it.copy(busy = false, gitMissing = false, status = snap.status, commits = commits, graph = snap.graph, hasRemote = snap.hasRemote, untrackedDirFiles = snap.untrackedDirFiles, notARepo = false, toast = msg) }
                     refreshBranchesIfLoaded()
                     onComplete?.invoke()
                 } else {

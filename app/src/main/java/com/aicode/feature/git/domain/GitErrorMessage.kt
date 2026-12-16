@@ -13,15 +13,36 @@ package com.aicode.feature.git.domain
 object GitErrorMessage {
 
     /**
+     * 匹配 shell 找不到 `git` 可执行文件时的典型 stderr：
+     * - BusyBox / dash / ash: `/bin/sh: git: not found`、`/bin/sh: 1: git: not found`、`sh: git: not found`
+     * - bash: `/bin/bash: git: command not found`、`bash: line 1: git: command not found`
+     * - zsh: `zsh: command not found: git`
+     * - Android toybox / mksh: `/system/bin/sh: git: inaccessible or not found`
+     *
+     * 要求 `git` 前为边界字符且紧跟冒号或空白，避免误伤 `repository '.../git' not found` 或 `tag 'git' not found`。
+     */
+    private val GIT_NOT_FOUND_REGEX = Regex(
+        """(?i)(?:^|[\n:/\s])git(?:\s*:\s*|\s+)(?:inaccessible or )?(?:command )?not found\b|command not found\s*:\s*git\b"""
+    )
+
+    /** 判断原始错误输出是否为当前环境缺少 `git` 命令（退出码 127）。 */
+    fun isGitNotFound(raw: String): Boolean = raw.isNotBlank() && GIT_NOT_FOUND_REGEX.containsMatchIn(raw)
+
+    /**
      * @param raw git 原始 stdout+stderr 文本（即 [GitCommandFailureException.output]）。
      * @return 友好提示；无匹配时返回 [raw] 原文。
      */
     fun friendly(raw: String): String {
         if (raw.isBlank()) return raw
 
+        // ---- 环境 ----
+        // 容器未完成初始化、精简镜像或远程主机未安装 git（须避开 tag/repository not found）
+        if (isGitNotFound(raw))
+            return "当前环境未安装 Git，请前往 Git 页面一键安装，或在终端运行 aicode 初始化环境"
+
         // ---- 仓库与工作区状态 ----
-        // 当前目录不是仓库
-        if (raw.contains("not a git repository"))
+        // 当前目录不是仓库（含 `git config --local` 在非仓库目录执行时的报错）
+        if (raw.contains("not a git repository") || raw.contains("can only be used inside a git repository"))
             return "当前目录不是 Git 仓库"
         // 仓库目录所有者异常（外部存储/多用户环境常见）
         if (raw.contains("detected dubious ownership"))

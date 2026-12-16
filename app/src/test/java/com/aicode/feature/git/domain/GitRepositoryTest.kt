@@ -544,4 +544,48 @@ class GitRepositoryTest {
         assertTrue(e is GitCommandFailureException)
         assertEquals("git 退出码 1", e?.message)
     }
+
+    // ── isGitInstalled() / installGit() ──────────────────────────
+
+    @Test
+    fun isGitInstalled_checksCommandVExitCode() = runTest {
+        assertTrue(createRepo("", exitCode = 0).isGitInstalled())
+        assertFalse(createRepo("/bin/sh: git: not found", exitCode = 127).isGitInstalled())
+    }
+
+    @Test
+    fun installGit_localMode_runsPackageInstallScriptAndSucceeds() = runTest {
+        val engine = mockk<CommandEngine>()
+        val capturedCmd = slot<String>()
+        coEvery { engine.runCommandSyncUnbounded(capture(capturedCmd), any(), any()) } returns CommandResult("ok", 0)
+        val workspace = mockk<WorkspaceRepository>()
+        every { workspace.currentPath() } returns workPath
+        val repo = GitRepository(engine, workspace, ExecutionModeHolder())
+
+        assertEquals("ok", repo.installGit())
+        assertTrue(capturedCmd.captured.contains("command -v git"))
+        assertTrue(capturedCmd.captured.contains("env-common.sh"))
+        assertTrue(capturedCmd.captured.contains("apk add --no-cache git"))
+    }
+
+    @Test
+    fun installGit_localMode_nonZeroExitThrowsFailure() = runTest {
+        val repo = createRepo("network unreachable", exitCode = 1)
+        val e = runCatching { repo.installGit() }.exceptionOrNull()
+        assertTrue(e is GitCommandFailureException)
+        assertEquals("network unreachable", (e as GitCommandFailureException).output)
+    }
+
+    @Test
+    fun installGit_remoteMode_rejectsAutoInstall() = runTest {
+        val engine = mockk<CommandEngine>(relaxed = true)
+        val workspace = mockk<WorkspaceRepository>()
+        every { workspace.currentPath() } returns workPath
+        val mode = ExecutionModeHolder().apply { setMode(ExecutionMode.REMOTE_SSH) }
+        val repo = GitRepository(engine, workspace, mode)
+
+        val e = runCatching { repo.installGit() }.exceptionOrNull()
+        assertTrue(e is GitCommandFailureException)
+        assertTrue(repo.isRemoteEnvironment())
+    }
 }

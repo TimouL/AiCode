@@ -1,6 +1,8 @@
 package com.aicode.feature.git.domain
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -145,6 +147,44 @@ class GitErrorMessageTest {
     fun authorIdentityUnknown_returnsIdentityHint() {
         val raw = "fatal: Author identity unknown"
         assertEquals("尚未配置提交署名，请在设置中填写用户名和邮箱", GitErrorMessage.friendly(raw))
+    }
+
+    // ── 环境缺少 Git ────────────────────────────────────────────
+
+    @Test
+    fun gitNotFound_shAndBashAndZsh_returnsInstallHint() {
+        val expected = "当前环境未安装 Git，请前往 Git 页面一键安装，或在终端运行 aicode 初始化环境"
+        val samples = listOf(
+            "/bin/sh: git: not found",
+            "/bin/sh: 1: git: not found",
+            "/bin/sh:git not found",
+            "sh: git: not found",
+            "/bin/bash: line 1: git: command not found",
+            "zsh: command not found: git",
+            "/system/bin/sh: git: inaccessible or not found",
+            "git: command not found"
+        )
+        samples.forEach { raw ->
+            assertTrue("应识别为缺 git：$raw", GitErrorMessage.isGitNotFound(raw))
+            assertEquals("应返回友好安装提示：$raw", expected, GitErrorMessage.friendly(raw))
+        }
+    }
+
+    @Test
+    fun gitNotFound_doesNotFalsePositiveOnRepoOrTagNamedGit() {
+        val repoMissing = "fatal: repository 'https://github.com/user/git' not found"
+        assertFalse(GitErrorMessage.isGitNotFound(repoMissing))
+        assertEquals("远程仓库不存在或无访问权限", GitErrorMessage.friendly(repoMissing))
+
+        val tagMissing = "error: tag 'git' not found."
+        assertFalse(GitErrorMessage.isGitNotFound(tagMissing))
+        assertEquals("标签不存在", GitErrorMessage.friendly(tagMissing))
+    }
+
+    @Test
+    fun localConfigOutsideRepo_returnsNotARepoHint() {
+        val raw = "fatal: --local can only be used inside a git repository"
+        assertEquals("当前目录不是 Git 仓库", GitErrorMessage.friendly(raw))
     }
 
     // ── 未命中 / 空输入 ─────────────────────────────────────────

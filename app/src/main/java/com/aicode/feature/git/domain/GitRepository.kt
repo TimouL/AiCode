@@ -49,6 +49,57 @@ class GitRepository @Inject constructor(
 
         /** diff 允许读取的单侧文件字节上限：超过则不拉内容，直接降级为「文件过大」。 */
         const val MAX_DIFF_FILE_BYTES = 2L * 1024 * 1024
+
+        /** 本地容器一键安装 Git 的超时上限（含包索引更新与镜像回退）。 */
+        const val INSTALL_GIT_TIMEOUT_MS = 180_000L
+
+        /**
+         * 本地容器内非交互安装 Git 的脚本：
+         * 1. 已安装时幂等补跑 `git_config` 后直接返回 0；
+         * 2. 优先复用容器预置公共库 `env-common.sh`（统一支持 apk/apt/dnf/yum/pacman，
+         *    默认源失败时自动探测国内镜像重试，装完自动配置工作区凭据 helper 与默认分支 `main`）；
+         * 3. 公共库缺失时退回直接调用包管理器安装 `git`（连带 `ca-certificates` 避免 HTTPS 校验失败）。
+         */
+        val INSTALL_GIT_SCRIPT = """
+            set -e
+            ENV_LIB="${'$'}{HOME:-/root}/.aicode/lib/env-common.sh"
+            if command -v git >/dev/null 2>&1; then
+                if [ -f "${'$'}ENV_LIB" ]; then
+                    . "${'$'}ENV_LIB"
+                    git_config || true
+                fi
+                exit 0
+            fi
+            if [ -f "${'$'}ENV_LIB" ]; then
+                . "${'$'}ENV_LIB"
+                detect_pmgr
+                if [ -n "${'$'}PMGR" ]; then
+                    if ! (pkg_add git ca-certificates || pkg_add git); then
+                        setup_mirror >/dev/null 2>&1 || true
+                        pkg_add git ca-certificates || pkg_add git
+                    fi
+                    command -v git >/dev/null 2>&1
+                    git_config || true
+                    exit 0
+                fi
+            fi
+            if command -v apk >/dev/null 2>&1; then
+                apk update && (apk add --no-cache git ca-certificates || apk add --no-cache git)
+            elif command -v apt-get >/dev/null 2>&1; then
+                export DEBIAN_FRONTEND=noninteractive
+                apt-get update -y && (apt-get install -y git ca-certificates || apt-get install -y git)
+            elif command -v dnf >/dev/null 2>&1; then
+                dnf install -y git ca-certificates || dnf install -y git
+            elif command -v yum >/dev/null 2>&1; then
+                yum install -y git ca-certificates || yum install -y git
+            elif command -v pacman >/dev/null 2>&1; then
+                pacman -Sy --noconfirm git ca-certificates || pacman -Sy --noconfirm git
+            else
+                echo "Unsupported package manager (apk/apt-get/dnf/yum/pacman)" >&2
+                exit 1
+            fi
+            command -v git >/dev/null 2>&1
+        """.trimIndent()
     }
     /**
      * 执行一条 `git` 子命令，返回合并后的 stdout+stderr 文本。仅用于只读命令（status/branches/log/remote 等）：
@@ -174,6 +225,37 @@ class GitRepository @Inject constructor(
 
     /** 容器是否就绪可执行 git 命令；未就绪时返回引导文案（供 Git 页在刷新前提示用户去终端页初始化）。 */
     fun notReadyHint(): String? = engine.notReadyHint()
+
+    /** 当前是否处于远程执行环境（如远程 SSH / 云端插件后端），供 UI 区分是否提供本地一键安装 Git。 */
+    fun isRemoteEnvironment(): Boolean = executionModeHolder.capabilities().isRemoteEnvironment
+
+    /**
+     * 当前执行环境是否已安装 `git` 可执行文件。
+     * 用于在刷新仓库前区分「环境缺少 git」与「工作区不是 Git 仓库」，避免把 `/bin/sh: git: not found`
+     * 误判为非仓库态。
+     */
+    suspend fun isGitInstalled(): Boolean {
+        return runCatching {
+            engine.runCommandSyncUnbounded("command -v git >/dev/null 2>&1", workspaceRepository.currentPath()).exitCode == 0
+        }.getOrElse { false }
+    }
+
+    /**
+     * 在本地容器内一键安装 `git`（并顺手配置凭据 helper 与默认分支 `main`）。
+     * 远程环境不擅自向远端服务器装包，直接抛 [GitCommandFailureException] 提示用户手动安装。
+     */
+    suspend fun installGit(): String {
+        if (isRemoteEnvironment()) {
+            throw GitCommandFailureException("远程环境不支持自动安装 Git，请在服务器上手动安装")
+        }
+        val result = engine.runCommandSyncUnbounded(
+            INSTALL_GIT_SCRIPT,
+            workspaceRepository.currentPath(),
+            INSTALL_GIT_TIMEOUT_MS
+        )
+        if (result.exitCode == 0) return result.output
+        throw GitCommandFailureException(result.output.ifBlank { "安装 Git 失败（退出码 ${result.exitCode}）" })
+    }
 
     /**
      * 在当前工作区初始化 git 仓库。

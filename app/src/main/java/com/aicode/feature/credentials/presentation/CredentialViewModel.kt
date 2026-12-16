@@ -11,6 +11,8 @@ import com.aicode.feature.credentials.data.remote.GitHubDeviceFlowClient
 import com.aicode.feature.credentials.data.remote.GitHubTokenPollResult
 import com.aicode.feature.credentials.domain.model.GitCredential
 import com.aicode.feature.credentials.domain.repository.CredentialRepository
+import com.aicode.feature.git.domain.GitCommandFailureException
+import com.aicode.feature.git.domain.GitErrorMessage
 import com.aicode.feature.git.domain.GitRepository
 import com.aicode.feature.workspace.data.repository.WorkspaceRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -241,6 +243,10 @@ class CredentialViewModel @Inject constructor(
     /** 保存提交署名与仓库地址：跑 `git config` 写入对应 key 真源 + 刷新回显。UI 与命令行同一文件。 */
     fun saveUserIdentity(name: String, email: String, repoUrl: String) {
         viewModelScope.launch {
+            gitRepository.notReadyHint()?.let { hint ->
+                toast(hint)
+                return@launch
+            }
             try {
                 gitRepository.setUserIdentity(name, email)
                 gitRepository.setRepoUrl(repoUrl)
@@ -248,7 +254,8 @@ class CredentialViewModel @Inject constructor(
                 toast(context.getString(R.string.credential_toast_identity_saved))
             } catch (e: Exception) {
                 FileLogger.e(TAG, "保存署名失败", e)
-                toast(context.getString(R.string.credential_toast_save_failed, e.message))
+                val raw = (e as? GitCommandFailureException)?.output ?: e.message.orEmpty()
+                toast(context.getString(R.string.credential_toast_save_failed, GitErrorMessage.friendly(raw)))
             }
         }
     }
