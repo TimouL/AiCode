@@ -166,6 +166,10 @@
     <string name="settings_shizuku_hint_not_running">点击打开 Shizuku 并启动服务</string>
     <string name="settings_shizuku_hint_denied">点击申请 Shizuku 授权</string>
     <string name="settings_shizuku_hint_ready">已获授权，AI 可通过 adb shell 执行命令</string>
+    <string name="settings_root_mode">Root 权限</string>
+    <string name="settings_root_mode_desc">开启后容器由 su 拉升的 proot 启动，AI 与终端的所有操作都以宿主 uid=0 执行，可直接读写 /data、/system；需先安装 Magisk / KernelSU / APatch 并授予本应用超级用户权限</string>
+    <string name="settings_root_mode_probing">正在申请 root 授权…（请在 Magisk 弹窗中允许）</string>
+    <string name="chat_bg_tasks_running">后台任务 %1$d 个运行中 · %2$s</string>
     <string name="settings_backup">备份与还原</string>
     <string name="settings_sponsor">赞助</string>
     <string name="settings_about">关于</string>

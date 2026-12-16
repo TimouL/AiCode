@@ -78,7 +78,14 @@ class ContainerRuntimeTest {
         every { installer.prootLoader32 } returns loader32
         every { installer.tawcrootBin } returns File(nativeDir, "libtawcroot.so")
 
-        val engine = LinuxContainerEngine(context, installer, detector, settingsRepo, homeResolver)
+        val engine = LinuxContainerEngine(
+            context,
+            installer,
+            detector,
+            settingsRepo,
+            homeResolver,
+            com.aicode.core.root.HostRoot()
+        )
         val tawcProfile = ContainerProfile.BUILTIN_ALPINE.copy(runtime = ContainerRuntime.TAWCROOT)
 
         assertEquals(ContainerRuntime.PROOT, engine.resolveEffectiveRuntime(tawcProfile))

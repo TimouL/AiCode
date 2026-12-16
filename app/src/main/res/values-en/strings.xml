@@ -166,6 +166,10 @@
     <string name="settings_shizuku_hint_not_running">Tap to open Shizuku and start the service</string>
     <string name="settings_shizuku_hint_denied">Tap to request Shizuku permission</string>
     <string name="settings_shizuku_hint_ready">Authorized — AI can run commands via adb shell</string>
+    <string name="settings_root_mode">Root access</string>
+    <string name="settings_root_mode_desc">When enabled, the container is launched by su, so every AI/terminal operation runs as host uid=0 and can read/write /data and /system directly. Requires Magisk / KernelSU / APatch with superuser granted to this app.</string>
+    <string name="settings_root_mode_probing">Requesting root… approve the Magisk prompt</string>
+    <string name="chat_bg_tasks_running">%1$d background tasks running · %2$s</string>
     <string name="settings_backup">Backup &amp; Restore</string>
     <string name="settings_sponsor">Sponsor</string>
     <string name="settings_about">About</string>
