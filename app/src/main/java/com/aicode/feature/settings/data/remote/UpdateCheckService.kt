@@ -3,9 +3,11 @@ package com.aicode.feature.settings.data.remote
 import android.content.Context
 import android.os.Build
 import com.aicode.R
+import com.aicode.core.util.FileLogger
 import com.aicode.core.util.compareVersions
 import com.aicode.core.util.parseVersionTag
 import com.aicode.feature.settings.data.repository.UpdateChannel
+import com.aicode.feature.settings.data.repository.buildDownloadUrl
 import com.google.gson.JsonParser
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
@@ -60,8 +62,15 @@ sealed interface UpdateCheckResult {
 class UpdateCheckService @Inject constructor(
     @param:ApplicationContext private val context: Context
 ) {
-    suspend fun checkForUpdate(currentVersion: String, channel: UpdateChannel): UpdateCheckResult =
+    suspend fun checkForUpdate(
+        currentVersion: String,
+        channel: UpdateChannel,
+        downloadMirror: String = ""
+    ): UpdateCheckResult =
         withContext(Dispatchers.IO) {
+            if (channel == UpdateChannel.BETA) {
+                return@withContext checkBetaUpdate(currentVersion, downloadMirror)
+            }
             runCatching {
                 val req = okhttp3.Request.Builder()
                     .url("$GITHUB_RELEASES_API?per_page=50")
@@ -75,10 +84,6 @@ class UpdateCheckService @Inject constructor(
                     val array = runCatching { JsonParser.parseString(body).asJsonArray }
                         .getOrNull()
                         ?: return@use UpdateCheckResult.Error(context.getString(R.string.about_parse_version_failed))
-
-                    if (channel == UpdateChannel.BETA) {
-                        return@use checkBetaRelease(array, currentVersion)
-                    }
 
                     val releases = array.mapNotNull { el ->
                         val obj = el.asJsonObject
@@ -115,27 +120,114 @@ class UpdateCheckService @Inject constructor(
         }
 
     /**
-     * 检查 `beta-latest` 滚动预发布：通过提交短 hash 判断远端 Beta 包是否不同于当前版本。
+     * 检查 `beta-latest` 滚动预发布：
+     * 1. 优先直查 `/releases/tags/beta-latest`（单条 Release，不会被历史 release 挤出翻页，且含完整日志与 sha256）；
+     * 2. 若 GitHub REST API 触发 403/429 限流或网络失败，自动降级拉取不限流的 `expanded_assets/beta-latest`
+     *    页面解析 APK 资产与 commit hash，保证冷启动与手动检查稳定可用。
+     */
+    private fun checkBetaUpdate(
+        currentVersion: String,
+        downloadMirror: String
+    ): UpdateCheckResult {
+        var apiError: String? = null
+        val apiResult = runCatching {
+            val req = okhttp3.Request.Builder()
+                .url("$GITHUB_RELEASES_API/tags/$BETA_ROLLING_TAG")
+                .header("Accept", "application/vnd.github+json")
+                .build()
+            SHARED_CLIENT.newCall(req).execute().use { resp ->
+                when {
+                    resp.code == 404 -> UpdateCheckResult.UpToDate
+                    !resp.isSuccessful -> {
+                        apiError = "HTTP ${resp.code}"
+                        null
+                    }
+                    else -> {
+                        val body = resp.body?.string().orEmpty()
+                        val betaObj = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull()
+                        if (betaObj == null) {
+                            apiError = context.getString(R.string.about_parse_version_failed)
+                            null
+                        } else {
+                            buildBetaUpdateResult(
+                                assets = parseAssets(betaObj),
+                                title = betaObj.get("name")?.asString.orEmpty(),
+                                notes = betaObj.get("body")?.asString.orEmpty(),
+                                currentVersion = currentVersion
+                            )
+                        }
+                    }
+                }
+            }
+        }.onFailure { err ->
+            apiError = err.message ?: context.getString(R.string.about_network_error)
+        }.getOrNull()
+
+        if (apiResult != null) return apiResult
+
+        FileLogger.w(
+            TAG,
+            "GitHub API 查询 $BETA_ROLLING_TAG 失败（${apiError ?: "unknown"}），尝试 expanded_assets 兜底"
+        )
+        return fetchBetaFromExpandedAssets(currentVersion, downloadMirror)
+            ?: UpdateCheckResult.Error(apiError ?: context.getString(R.string.about_network_error))
+    }
+
+    /** 从 GitHub 网页的 `expanded_assets/beta-latest` 片段解析 APK 资产（不受 REST API 60次/小时限流）。 */
+    private fun fetchBetaFromExpandedAssets(
+        currentVersion: String,
+        downloadMirror: String
+    ): UpdateCheckResult? {
+        val candidateUrls = buildList {
+            add(GITHUB_BETA_EXPANDED_ASSETS_URL)
+            val mirrored = buildDownloadUrl(GITHUB_BETA_EXPANDED_ASSETS_URL, downloadMirror)
+            if (mirrored != GITHUB_BETA_EXPANDED_ASSETS_URL) add(mirrored)
+        }
+        for (url in candidateUrls) {
+            val assets = runCatching {
+                val req = okhttp3.Request.Builder()
+                    .url(url)
+                    .header("Accept", "text/html")
+                    .header("X-Requested-With", "XMLHttpRequest")
+                    .build()
+                SHARED_CLIENT.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        FileLogger.w(TAG, "expanded_assets 请求失败 ($url): HTTP ${resp.code}")
+                        return@use null
+                    }
+                    parseExpandedBetaAssetsHtml(resp.body?.string().orEmpty())
+                        .takeIf { it.isNotEmpty() }
+                }
+            }.onFailure { err ->
+                FileLogger.w(TAG, "expanded_assets 请求异常 ($url): ${err.message}")
+            }.getOrNull()
+            if (assets != null) {
+                return buildBetaUpdateResult(
+                    assets = assets,
+                    title = "",
+                    notes = "",
+                    currentVersion = currentVersion
+                )
+            }
+        }
+        return null
+    }
+
+    /**
+     * 通过提交短 hash 判断远端 `beta-latest` 包是否不同于当前版本。
      *
      * 滚动预发布的 tag 固定为 `beta-latest`（非语义版本号），每次 `main` 推送都会原地覆盖
      * APK 资产（`aicode-universal-beta-<sha7>.apk`）与 Release 说明里的 commit SHA。
      */
-    private fun checkBetaRelease(
-        array: com.google.gson.JsonArray,
+    private fun buildBetaUpdateResult(
+        assets: List<UpdateAsset>,
+        title: String,
+        notes: String,
         currentVersion: String
     ): UpdateCheckResult {
-        val betaObj = array.firstNotNullOfOrNull { el ->
-            val obj = runCatching { el.asJsonObject }.getOrNull() ?: return@firstNotNullOfOrNull null
-            val tag = obj.get("tag_name")?.asString ?: return@firstNotNullOfOrNull null
-            if (tag.equals(BETA_ROLLING_TAG, ignoreCase = true)) obj else null
-        } ?: return UpdateCheckResult.UpToDate
-
-        val assets = parseAssets(betaObj)
         val abiToken = preferredAbiToken(Build.SUPPORTED_ABIS.toList())
         val selectedAsset = selectUpdateAsset(assets, BETA_ROLLING_TAG, abiToken)
             ?: assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
-        val title = betaObj.get("name")?.asString.orEmpty()
-        val notes = betaObj.get("body")?.asString.orEmpty()
 
         val remoteHash = extractBetaReleaseHash(selectedAsset?.name, title, notes)
         val localHash = extractVersionCommitHash(currentVersion)
@@ -219,7 +311,10 @@ class UpdateCheckService @Inject constructor(
         } ?: emptyList()
 
     private companion object {
+        const val TAG = "UpdateCheckService"
         const val GITHUB_RELEASES_API = "https://api.github.com/repos/TimouL/AiCode/releases"
+        const val GITHUB_BETA_EXPANDED_ASSETS_URL =
+            "https://github.com/TimouL/AiCode/releases/expanded_assets/$BETA_ROLLING_TAG"
         const val SHA256_PREFIX = "sha256:"
         val SHARED_CLIENT by lazy {
             okhttp3.OkHttpClient.Builder()
@@ -231,6 +326,44 @@ class UpdateCheckService @Inject constructor(
 
 /** 滚动 Beta 预发布的固定 Tag 名（与 `.github/workflows/beta.yml` 保持一致）。 */
 const val BETA_ROLLING_TAG = "beta-latest"
+
+private const val GITHUB_HOST = "https://github.com"
+private val EXPANDED_BETA_APK_HREF_REGEX = Regex(
+    """href=["']((?:https://github\.com)?/TimouL/AiCode/releases/download/[^"'?#]+\.apk)(?:[?#][^"']*)?["']""",
+    RegexOption.IGNORE_CASE
+)
+
+/**
+ * 从 GitHub `releases/expanded_assets/beta-latest` HTML 片段中提取 APK 资产列表。
+ *
+ * 返回的 `url` 一律规范为原始 `https://github.com/...` 下载地址（由下载器按需拼接加速镜像）。
+ */
+internal fun parseExpandedBetaAssetsHtml(html: String): List<UpdateAsset> {
+    if (html.isBlank()) return emptyList()
+    val seen = LinkedHashSet<String>()
+    val result = ArrayList<UpdateAsset>()
+    for (match in EXPANDED_BETA_APK_HREF_REGEX.findAll(html)) {
+        val rawHref = match.groupValues[1]
+        val fullUrl = if (rawHref.startsWith("http://", ignoreCase = true) ||
+            rawHref.startsWith("https://", ignoreCase = true)
+        ) {
+            rawHref
+        } else {
+            GITHUB_HOST + rawHref
+        }
+        val name = rawHref.substringAfterLast('/')
+        if (name.isBlank() || !seen.add(name.lowercase())) continue
+        result.add(
+            UpdateAsset(
+                name = name,
+                url = fullUrl,
+                size = 0L,
+                sha256 = null
+            )
+        )
+    }
+    return result
+}
 
 private val VERSION_COMMIT_REGEX = Regex("""\+(?:g)?([0-9a-fA-F]{7,40})""")
 private val BETA_APK_HASH_REGEX = Regex("""beta-([0-9a-fA-F]{7,40})\.apk$""", RegexOption.IGNORE_CASE)

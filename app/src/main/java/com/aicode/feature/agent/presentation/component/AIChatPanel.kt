@@ -1375,6 +1375,7 @@ fun AIChatPanel(
                 onToggleMode = { viewModel.setSessionMode(it) },
                 connectionState = connectionState?.takeIf { isRemote && isBuiltinRemoteSsh },
                 onReconnect = settingsViewModel?.let { vm -> { vm.reconnectSsh() } },
+                onBetaBadgeClick = settingsViewModel?.let { vm -> { vm.checkUpdate(manual = true) } },
                 showMenuButton = showMenuButton,
                 terminalActive = terminalActive,
                 gitActive = gitActive,

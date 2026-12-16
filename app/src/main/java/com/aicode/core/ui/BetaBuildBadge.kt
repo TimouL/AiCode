@@ -1,5 +1,6 @@
 package com.aicode.core.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -10,15 +11,30 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import com.aicode.R
 import com.aicode.core.theme.Radius
 import com.aicode.core.theme.Spacing
 
 @Composable
-fun BetaBuildBadge(modifier: Modifier = Modifier) {
+fun BetaBuildBadge(
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null
+) {
     val context = LocalContext.current
     val isBeta = remember(context) { context.applicationContext.packageName.endsWith(".beta") }
     if (!isBeta) return
+
+    val checkUpdateLabel = stringResource(R.string.about_check_update)
+    val clickModifier = if (onClick != null) {
+        Modifier.clickable(
+            onClickLabel = checkUpdateLabel,
+            role = Role.Button,
+            onClick = onClick
+        )
+    } else {
+        Modifier
+    }
 
     Surface(
         modifier = modifier,
@@ -27,7 +43,7 @@ fun BetaBuildBadge(modifier: Modifier = Modifier) {
     ) {
         Text(
             text = stringResource(R.string.common_beta),
-            modifier = Modifier.padding(horizontal = Spacing.sm, vertical = Spacing.xs),
+            modifier = clickModifier.padding(horizontal = Spacing.sm, vertical = Spacing.xs),
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurface,
             maxLines = 1

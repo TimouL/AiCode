@@ -1978,12 +1978,13 @@ class SettingsViewModel @Inject constructor(
     // ── 检查更新 ──
 
     /**
-     * 检查更新。手动模式（关于页点击）不受开关与间隔限制；自动模式（主页启动）
-     * 需开关开启且距上次自动检测已满 12 小时，失败时静默（不弹错误窗），无论结果都记录检测时间。
+     * 检查更新。手动模式（关于页点击或点击顶栏 Beta 标签）不受开关与冷却间隔限制；
+     * 自动模式（主页启动）需开关开启且距上次成功检测已过冷却期（Beta 通道 10 分钟，其它通道 12 小时），
+     * 失败时静默记录日志且不计入冷却时间，确保下次启动能正常重试。
      */
     fun checkUpdate(manual: Boolean) {
         val current = _updateCheckState.value
-        // 下载中 / 安装包已就绪：不打断当前流程；手动点「版本」行只把弹窗重新亮出来，不重下
+        // 下载中 / 安装包已就绪：不打断当前流程；手动点击只把弹窗重新亮出来，不重下
         if (current is UpdateCheckUiState.Downloading || current is UpdateCheckUiState.ReadyToInstall) {
             if (manual) _updateCheckVisible.value = true
             return
@@ -1993,9 +1994,10 @@ class SettingsViewModel @Inject constructor(
             if (manual) _updateCheckVisible.value = true
             return
         }
+        val channel = updateCheckSettingsRepository.channel
         if (!manual) {
             if (!updateCheckSettingsRepository.autoCheckEnabled) return
-            if (updateCheckSettingsRepository.hasCheckedRecently()) return
+            if (updateCheckSettingsRepository.hasCheckedRecently(channel)) return
         }
         viewModelScope.launch {
             // 手动检查显示「检测中」反馈；自动检查全程无感，仅检测到新版本才弹窗
@@ -2005,7 +2007,8 @@ class SettingsViewModel @Inject constructor(
             }
             val result = updateCheckService.checkForUpdate(
                 currentVersion = currentVersionName(),
-                channel = updateCheckSettingsRepository.channel
+                channel = channel,
+                downloadMirror = updateCheckSettingsRepository.downloadMirror
             )
             _updateCheckState.value = when (result) {
                 is UpdateCheckResult.UpToDate -> {
@@ -2020,16 +2023,17 @@ class SettingsViewModel @Inject constructor(
                     )
                 }
                 is UpdateCheckResult.Error -> {
+                    FileLogger.w("SettingsViewModel", "检查更新失败 (manual=$manual, channel=$channel): ${result.message}")
                     if (manual) UpdateCheckUiState.Error(result.message) else UpdateCheckUiState.Idle
                 }
             }
             // 无论结果如何，都刷新 ~/.aicode/update-info.json 供 AI 读取
             updateCheckSettingsRepository.writeUpdateInfo(
                 currentVersion = currentVersionName(),
-                channel = updateCheckSettingsRepository.channel,
+                channel = channel,
                 result = result
             )
-            if (!manual) {
+            if (!manual && result !is UpdateCheckResult.Error) {
                 updateCheckSettingsRepository.markCheckedNow()
             }
         }

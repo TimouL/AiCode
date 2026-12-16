@@ -50,12 +50,12 @@ class UpdateCheckSettingsRepository @Inject constructor(
             prefs.edit().putString(KEY_DOWNLOAD_MIRROR, value.trim()).apply()
         }
 
-    /** 距上次自动检测是否不足 [AUTO_CHECK_INTERVAL_MILLIS]。 */
-    fun hasCheckedRecently(): Boolean {
+    /** 距上次自动检测是否仍在冷却期内（Beta 通道 10 分钟，其它通道 12 小时）。 */
+    fun hasCheckedRecently(channel: UpdateChannel = this.channel): Boolean {
         val last = prefs.getLong(KEY_LAST_CHECKED_AT, 0L)
         if (last <= 0L) return false
         // 系统时间被调回时 now - last 为负，按「刚检测过」处理，避免立即重复请求
-        return System.currentTimeMillis() - last < AUTO_CHECK_INTERVAL_MILLIS
+        return System.currentTimeMillis() - last < autoCheckIntervalMillis(channel)
     }
 
     /** 记录本次自动检测时间。 */
@@ -105,9 +105,19 @@ class UpdateCheckSettingsRepository @Inject constructor(
         const val KEY_CHANNEL = "update_channel"
         const val KEY_LAST_CHECKED_AT = "last_checked_at"
         const val KEY_DOWNLOAD_MIRROR = "download_mirror"
-
-        const val AUTO_CHECK_INTERVAL_MILLIS = 12L * 60 * 60 * 1000
     }
+}
+
+/** 正式版 / 预览版自动检查更新冷却间隔：12 小时。 */
+internal const val AUTO_CHECK_INTERVAL_MILLIS = 12L * 60 * 60 * 1000
+
+/** Beta 滚动版自动检查更新冷却间隔：10 分钟。 */
+internal const val BETA_AUTO_CHECK_INTERVAL_MILLIS = 10L * 60 * 1000
+
+/** 根据更新通道返回自动检查更新的冷却间隔（毫秒）。 */
+internal fun autoCheckIntervalMillis(channel: UpdateChannel): Long = when (channel) {
+    UpdateChannel.BETA -> BETA_AUTO_CHECK_INTERVAL_MILLIS
+    UpdateChannel.STABLE, UpdateChannel.LATEST -> AUTO_CHECK_INTERVAL_MILLIS
 }
 
 /** 默认下载镜像源：gh-proxy 的 CDN 节点。 */

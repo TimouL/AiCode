@@ -1,5 +1,7 @@
 package com.aicode.feature.settings.data.remote
 
+import com.aicode.feature.settings.data.repository.UpdateChannel
+import com.aicode.feature.settings.data.repository.autoCheckIntervalMillis
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -171,5 +173,48 @@ class UpdateAssetSelectorTest {
         assertTrue(isSameCommitHash("F79DBCAE", "f79dbca"))
         assertFalse(isSameCommitHash("3c979ef", "f79dbca"))
         assertFalse(isSameCommitHash("short", "short123"))
+    }
+
+    @Test
+    fun parseExpandedBetaAssetsHtml_extractsUniqueApkAssets() {
+        val html = """
+            <ul>
+              <li><a href="/TimouL/AiCode/releases/download/beta-latest/aicode-universal-beta-f91db86-mapping.txt" rel="nofollow">mapping</a></li>
+              <li><a href="/TimouL/AiCode/releases/download/beta-latest/aicode-universal-beta-f91db86.apk" rel="nofollow">apk</a></li>
+              <li><a href="/TimouL/AiCode/releases/download/beta-latest/aicode-universal-beta-f91db86.apk?download=1" rel="nofollow">dup</a></li>
+              <li><a href='https://github.com/TimouL/AiCode/releases/download/beta-latest/aicode-arm64-beta-f91db86.apk'>arm64</a></li>
+            </ul>
+        """.trimIndent()
+
+        val assets = parseExpandedBetaAssetsHtml(html)
+        assertEquals(2, assets.size)
+        assertEquals("aicode-universal-beta-f91db86.apk", assets[0].name)
+        assertEquals(
+            "https://github.com/TimouL/AiCode/releases/download/beta-latest/aicode-universal-beta-f91db86.apk",
+            assets[0].url
+        )
+        assertEquals("aicode-arm64-beta-f91db86.apk", assets[1].name)
+        assertEquals(
+            "https://github.com/TimouL/AiCode/releases/download/beta-latest/aicode-arm64-beta-f91db86.apk",
+            assets[1].url
+        )
+        assertEquals("f91db86", extractBetaReleaseHash(assets[0].name, "", ""))
+    }
+
+    @Test
+    fun parseExpandedBetaAssetsHtml_returnsEmptyForBlankOrNoApk() {
+        assertTrue(parseExpandedBetaAssetsHtml("").isEmpty())
+        assertTrue(
+            parseExpandedBetaAssetsHtml(
+                """<a href="/TimouL/AiCode/releases/download/beta-latest/mapping.txt">mapping</a>"""
+            ).isEmpty()
+        )
+    }
+
+    @Test
+    fun autoCheckIntervalMillis_betaIs10MinutesAndOthersAre12Hours() {
+        assertEquals(10L * 60 * 1000, autoCheckIntervalMillis(UpdateChannel.BETA))
+        assertEquals(12L * 60 * 60 * 1000, autoCheckIntervalMillis(UpdateChannel.STABLE))
+        assertEquals(12L * 60 * 60 * 1000, autoCheckIntervalMillis(UpdateChannel.LATEST))
     }
 }

@@ -84,6 +84,7 @@ internal fun ChatHeader(
     onToggleMode: (AgentMode) -> Unit,
     connectionState: com.aicode.feature.agent.domain.container.ConnectionState? = null,
     onReconnect: (() -> Unit)? = null,
+    onBetaBadgeClick: (() -> Unit)? = null,
     showMenuButton: Boolean = true,
     terminalActive: Boolean = false,
     gitActive: Boolean = false,
@@ -131,7 +132,10 @@ internal fun ChatHeader(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)
                         )
-                        BetaBuildBadge(modifier = Modifier.padding(start = Spacing.sm))
+                        BetaBuildBadge(
+                            modifier = Modifier.padding(start = Spacing.sm),
+                            onClick = onBetaBadgeClick
+                        )
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
