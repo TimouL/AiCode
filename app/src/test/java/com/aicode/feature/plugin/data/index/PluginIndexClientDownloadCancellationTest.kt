@@ -34,6 +34,7 @@ class PluginIndexClientDownloadCancellationTest {
     fun cancellingDownloadClosesHttpConnection() = runBlocking {
         val server = ServerSocket(0)
         val requestChecked = CountDownLatch(1)
+        val disconnectObserved = CountDownLatch(1)
         val disconnected = AtomicBoolean(false)
         val serverFailure = AtomicBoolean(false)
         val serverThread = Thread {
@@ -67,6 +68,7 @@ class PluginIndexClientDownloadCancellationTest {
                 serverFailure.set(true)
                 requestChecked.countDown()
             } finally {
+                disconnectObserved.countDown()
                 server.close()
             }
         }.apply { start() }
@@ -92,6 +94,7 @@ class PluginIndexClientDownloadCancellationTest {
             assertTrue("The streamed download should still be active", download.isActive)
             download.cancelAndJoin()
             assertTrue(requestChecked.await(5, TimeUnit.SECONDS))
+            assertTrue(disconnectObserved.await(5, TimeUnit.SECONDS))
             assertTrue("Cancellation should close the download socket", disconnected.get())
             assertTrue("The local server should handle the request", !serverFailure.get())
         } finally {
