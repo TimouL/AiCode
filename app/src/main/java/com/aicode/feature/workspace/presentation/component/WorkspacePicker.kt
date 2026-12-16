@@ -297,18 +297,19 @@ fun WorkspaceSidebarDialogHost(
 }
 
 /**
- * 工作区选择面板 + 切换确认弹窗的公共宿主：Chip 与 IconButton 两个入口共用，
+ * 工作区选择面板 + 切换确认弹窗的公共宿主：Chip、IconButton 与聊天输入框项目栏共用，
  * 有会话运行时切换需先确认（确认回调由调用方执行停止逻辑）。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun WorkspaceSelectionHost(
+fun WorkspaceSelectionHost(
     visible: Boolean,
     onDismiss: () -> Unit,
     viewModel: WorkspaceViewModel,
     hasRunningSessions: () -> Boolean,
     isWorkspaceBusy: (Workspace) -> Boolean,
-    onSwitchConfirmed: () -> Unit
+    onSwitchConfirmed: () -> Unit,
+    onSelectWorkspace: ((Workspace) -> Unit)? = null
 ) {
     val workspaces by viewModel.workspaces.collectAsStateWithLifecycle()
     val current by viewModel.current.collectAsStateWithLifecycle()
@@ -324,6 +325,11 @@ private fun WorkspaceSelectionHost(
     }
 
     fun select(ws: Workspace) {
+        if (onSelectWorkspace != null) {
+            onDismiss()
+            onSelectWorkspace(ws)
+            return
+        }
         if (hasRunningSessions()) {
             pendingWorkspaceSelect = ws
         } else {

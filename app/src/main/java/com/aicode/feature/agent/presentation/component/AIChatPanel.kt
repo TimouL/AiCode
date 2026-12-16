@@ -108,7 +108,10 @@ import com.aicode.feature.settings.domain.model.DashboardContext
 import com.aicode.feature.settings.domain.model.ProviderDashboardState
 import com.aicode.feature.settings.domain.model.modelMetadataKey
 import com.aicode.feature.workspace.domain.WorkspacePathMapper
+import com.aicode.feature.workspace.domain.model.Workspace
+import com.aicode.feature.workspace.domain.model.WorkspaceType
 import com.aicode.feature.workspace.presentation.WorkspaceViewModel
+import com.aicode.feature.workspace.presentation.component.WorkspaceSelectionHost
 import compose.icons.FeatherIcons
 import compose.icons.feathericons.ArrowDown
 import java.io.File
@@ -229,6 +232,7 @@ fun AIChatPanel(
     welcomePluginEntries: List<PluginUiEntry> = emptyList(),
     settingsViewModel: SettingsViewModel? = null,
     workspaceViewModel: WorkspaceViewModel? = null,
+    onSelectWorkspace: ((Workspace) -> Unit)? = null,
     onOpenDrawer: () -> Unit,
     showMenuButton: Boolean = true,
     /** 大屏右栏当前开的是终端 / Git 时，顶栏对应入口高亮。 */
@@ -333,6 +337,12 @@ fun AIChatPanel(
         }
     }
     val currentWorkspace = workspaceViewModel?.current?.collectAsStateWithLifecycle()?.value
+    val workspaceSidebarPreferences = workspaceViewModel?.sidebarPreferences?.collectAsStateWithLifecycle()?.value
+    val currentWorkspaceDisplayName = currentWorkspace?.let { ws ->
+        workspaceSidebarPreferences?.alias(ws.ref)?.trim()?.takeIf(String::isNotBlank) ?: ws.name
+    }
+    val currentWorkspaceIsRemote = currentWorkspace?.type == WorkspaceType.REMOTE
+    var showWorkspacePicker by remember { mutableStateOf(false) }
     val workspaceInitError = workspaceViewModel?.initError?.collectAsStateWithLifecycle()?.value
     val projectRoot = currentWorkspace?.path ?: ""
     val currentMode by viewModel.currentSessionMode.collectAsStateWithLifecycle()
@@ -1689,6 +1699,9 @@ fun AIChatPanel(
                 onModelSheetDismiss = onDismissModelSheetInOnboarding,
                 // 主页模型弹层的「测试」按钮：直接复用设置页的连通性测试链路，状态由弹层自己持有。
                 onRunModelTest = settingsViewModel?.let { svm -> { p, m -> svm.runModelTest(p, m) } },
+                workspaceName = currentWorkspaceDisplayName,
+                workspaceIsRemote = currentWorkspaceIsRemote,
+                onWorkspaceClick = workspaceViewModel?.let { { showWorkspacePicker = true } },
                 modifier = Modifier
                     .fillMaxWidth()
                     .onboardingTarget(OnboardingStep.SEND_MESSAGE)
@@ -1843,6 +1856,17 @@ fun AIChatPanel(
         // 平板双栏下不会只盖住聊天列，也不会被 MainActivity 画在最上层的全局背景水印压住。
         ImageViewerHost(state = imageViewerState, load = chatImageLoad)
         VideoPlayerHost(state = videoPlayerState, resolve = chatVideoResolve)
+        workspaceViewModel?.let { wvm ->
+            WorkspaceSelectionHost(
+                visible = showWorkspacePicker,
+                onDismiss = { showWorkspacePicker = false },
+                viewModel = wvm,
+                hasRunningSessions = { viewModel.requiresWorkspaceSwitchStop() },
+                isWorkspaceBusy = { ws -> viewModel.isWorkspaceBusy(ws.ref, ws.path) },
+                onSwitchConfirmed = { viewModel.stopForWorkspaceSwitchIfNeeded() },
+                onSelectWorkspace = onSelectWorkspace
+            )
+        }
     }
 }
 
