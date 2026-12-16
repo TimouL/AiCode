@@ -1284,11 +1284,70 @@ fun AIChatPanel(
         }
     }
 
+    val htmlCardPool = remember(currentSessionId) { HtmlCardPoolState() }
+    val htmlCardHost = remember(
+        htmlCardPool,
+        currentFile,
+        selectedCode,
+        projectRoot
+    ) {
+        HtmlCardHost(
+            pool = htmlCardPool,
+            onSendMessage = { rawText ->
+                val text = rawText.trim()
+                if (text.isNotEmpty()) {
+                    val result = viewModel.enqueueAgentRequest(
+                        request = text,
+                        modelRequest = text,
+                        currentFile = currentFile,
+                        selectedCode = selectedCode,
+                        projectRoot = projectRoot,
+                        inputImages = emptyList(),
+                        inputAttachments = emptyList()
+                    )
+                    when (result) {
+                        EnqueueAgentRequestResult.Accepted -> {
+                            followBottom = true
+                            scope.launch {
+                                kotlinx.coroutines.delay(0)
+                                snapToBottom()
+                            }
+                        }
+                        EnqueueAgentRequestResult.ExternalSessionBusy -> Toast.makeText(
+                            context,
+                            context.getString(R.string.chat_external_session_busy),
+                            Toast.LENGTH_LONG
+                        ).show()
+                        EnqueueAgentRequestResult.AttachmentsUnsupported -> Toast.makeText(
+                            context,
+                            context.getString(R.string.chat_attachment_workflow_unsupported),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            },
+            onFillDraft = { rawText ->
+                val text = rawText.trim()
+                if (text.isNotEmpty()) {
+                    val existing = viewModel.inputDraft.value
+                    val next = if (existing.isBlank()) text else "${existing.trimEnd()}\n$text"
+                    viewModel.updateInputDraft(next)
+                    Toast.makeText(
+                        context,
+                        context.getString(R.string.html_card_draft_filled),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        )
+    }
+
     CompositionLocalProvider(
         LocalMarkdownImageTransformer provides markdownImageTransformer,
         LocalImageViewer provides imageViewerState,
         LocalVideoPlayer provides videoPlayerState,
         LocalAttachmentOpener provides attachmentOpener,
+        LocalHtmlCardHost provides htmlCardHost,
         LocalSubAgentCardHost provides SubAgentCardHost(
             states = subAgentCards,
             onOpen = { id -> viewModel.selectSession(id) },
@@ -1856,6 +1915,7 @@ fun AIChatPanel(
         // 平板双栏下不会只盖住聊天列，也不会被 MainActivity 画在最上层的全局背景水印压住。
         ImageViewerHost(state = imageViewerState, load = chatImageLoad)
         VideoPlayerHost(state = videoPlayerState, resolve = chatVideoResolve)
+        HtmlCardFullscreenHost(host = htmlCardHost)
         workspaceViewModel?.let { wvm ->
             WorkspaceSelectionHost(
                 visible = showWorkspacePicker,

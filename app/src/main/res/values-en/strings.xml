@@ -2794,4 +2794,28 @@
     <string name="touch_lock_unlock_cd">Hold for 3 seconds to exit touch lock</string>
     <string name="plugin_text_action_desc">Plugin actions</string>
     <string name="project_tools_all_settings">All settings</string>
+
+    <!-- Chat interactive HTML preview cards -->
+    <string name="chat_status_rendering_html_card">Rendering interactive preview…</string>
+    <string name="html_card_external_badge">HTTPS</string>
+    <string name="html_card_external_enabled_toast">External HTTPS resources enabled and reloaded</string>
+    <string name="html_card_external_disabled_toast">Switched back to strict offline sandbox</string>
+    <string name="html_card_allow_external">Allow external resources and reload</string>
+    <string name="html_card_disable_external">Switch to offline sandbox</string>
+    <string name="html_card_view_source">View HTML source</string>
+    <string name="html_card_show_preview">Back to preview</string>
+    <string name="html_card_fullscreen">Full-screen interactive view</string>
+    <string name="html_card_file_missing">Preview file is missing. Ask the AI to regenerate it.</string>
+    <string name="html_card_source_copied">HTML source copied</string>
+    <string name="html_card_load_failed">Preview failed to load or renderer stopped</string>
+    <string name="html_card_reload">Reload</string>
+    <string name="html_card_expand_hint">Content is tall — tap for full-screen view</string>
+    <string name="html_card_mode_offline">Offline sandbox</string>
+    <string name="html_card_mode_external">HTTPS external resources allowed</string>
+    <string name="html_card_viewport_mobile">Mobile viewport</string>
+    <string name="html_card_viewport_full">Full-width viewport</string>
+    <string name="html_card_paused_hint">Older interactive card paused to save memory. Tap to load preview.</string>
+    <string name="html_card_load_preview">Load interactive preview</string>
+    <string name="html_card_copy_source">Copy source</string>
+    <string name="html_card_draft_filled">Inserted into chat input</string>
 </resources>

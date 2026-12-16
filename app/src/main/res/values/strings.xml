@@ -2791,4 +2791,28 @@
     <string name="touch_lock_unlock_cd">长按 3 秒退出防误触模式</string>
     <string name="plugin_text_action_desc">插件动作</string>
     <string name="project_tools_all_settings">全部配置</string>
+
+    <!-- 聊天交互式 HTML 预览卡片 -->
+    <string name="chat_status_rendering_html_card">正在渲染交互预览…</string>
+    <string name="html_card_external_badge">外链</string>
+    <string name="html_card_external_enabled_toast">已允许加载 HTTPS 外部资源并重载</string>
+    <string name="html_card_external_disabled_toast">已切回严格离线沙箱并重载</string>
+    <string name="html_card_allow_external">允许外部资源并重载</string>
+    <string name="html_card_disable_external">切回离线沙箱</string>
+    <string name="html_card_view_source">查看 HTML 源码</string>
+    <string name="html_card_show_preview">返回预览</string>
+    <string name="html_card_fullscreen">全屏交互</string>
+    <string name="html_card_file_missing">预览文件已不存在，可让 AI 重新生成。</string>
+    <string name="html_card_source_copied">已复制 HTML 源码</string>
+    <string name="html_card_load_failed">预览渲染失败或进程已中断</string>
+    <string name="html_card_reload">重新加载</string>
+    <string name="html_card_expand_hint">内容较长，点此全屏交互</string>
+    <string name="html_card_mode_offline">离线沙箱</string>
+    <string name="html_card_mode_external">已放行 HTTPS 外部资源</string>
+    <string name="html_card_viewport_mobile">手机视口</string>
+    <string name="html_card_viewport_full">全宽视口</string>
+    <string name="html_card_paused_hint">历史交互卡片已休眠以节省内存，点击即可加载交互预览。</string>
+    <string name="html_card_load_preview">加载交互预览</string>
+    <string name="html_card_copy_source">复制源码</string>
+    <string name="html_card_draft_filled">已填入聊天输入框</string>
 </resources>

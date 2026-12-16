@@ -1,5 +1,6 @@
 package com.aicode.feature.agent.presentation.component
 
+import com.aicode.feature.agent.domain.tool.ui.RenderHtmlTool
 import com.aicode.feature.agent.presentation.AgentUIMessage
 import com.aicode.feature.agent.presentation.MessageRole
 import com.aicode.feature.agent.presentation.hasVisibleContent
@@ -75,18 +76,24 @@ internal data class TurnHeaderState(
     val expanded: Boolean,
 )
 
+/** 渲染成功的交互 HTML 预览卡片：卡片本身就是主产出物，不参与工具分组也不被整轮折叠。 */
+private fun AgentUIMessage.isInteractiveHtmlCard(): Boolean =
+    role == MessageRole.TOOL && toolName == RenderHtmlTool.TOOL_NAME && !isError
+
 /**
  * 该消息是否参与「连续工具调用」分组。
  *
  * 上下文压缩失败/摘要、后台通知这些 TOOL 消息各有专用渲染分支（见 [AgentMessageItem] 的早退），
  * 混进分组会被当成普通工具行，故一并排除；普通消息（用户/助手）天然打断分组。
  *
- * **带附件的工具（`sendFile` / `generateImage`）也不分组**：它们产出的文件行就是结果本身，
- * 折进「N 次工具调用」后随分组默认收起，等于把发来的文件藏起来；留作顶层 item 才常显。
+ * **带附件的工具（`sendFile` / `generateImage`）与交互 HTML 卡片（`renderHtml`）也不分组**：
+ * 它们产出的文件行或交互卡片就是结果本身，折进「N 次工具调用」后随分组默认收起等于把产出藏起来；
+ * 留作顶层 item 才常显。
  */
 private fun AgentUIMessage.isGroupableTool(): Boolean =
     role == MessageRole.TOOL && !isCompactionFailure && !isContextSummary &&
-        !isCompactionMarker && !isBackgroundNotification && attachments.isEmpty()
+        !isCompactionMarker && !isBackgroundNotification && attachments.isEmpty() &&
+        !isInteractiveHtmlCard()
 
 /** 分组标识：取组内首条消息 id，保证一批工具调用在追加过程中 item key 稳定（不会重建导致视口跳动）。 */
 private fun toolGroupKey(first: AgentUIMessage): String = "toolgroup:${first.id}"
@@ -318,12 +325,12 @@ internal fun splitChatTurns(messages: List<AgentUIMessage>): Pair<List<AgentUIMe
 /**
  * 该消息在整轮折叠里是否「常显」——不参与过程折叠，无论轮展开与否都显示。
  *
- * 仅限带附件的工具（sendFile / generateImage 产出的文件行）：文件就是结果本身，折进
- * 「N 次工具调用」或整轮折叠等于把产出物藏起来。后台通知与压缩卡片是过程性提示，
+ * 仅限带附件的工具（sendFile / generateImage 产出的文件行）与成功渲染的交互 HTML 卡片（renderHtml）：
+ * 它们本身就是产出物，折进「N 次工具调用」或整轮折叠等于把结果藏起来。后台通知与压缩卡片是过程性提示，
  * 随过程一起折叠（见 [isSystemCardInTurn]）。
  */
 private fun AgentUIMessage.isPersistentInTurn(): Boolean =
-    role == MessageRole.TOOL && attachments.isNotEmpty()
+    (role == MessageRole.TOOL && attachments.isNotEmpty()) || isInteractiveHtmlCard()
 
 /**
  * 系统注入的卡片型消息（后台通知条 / 压缩标记·摘要·失败）：折进轮过程，且不得被选为

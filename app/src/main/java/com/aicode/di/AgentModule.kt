@@ -45,6 +45,7 @@ import com.aicode.feature.agent.domain.tool.question.AskUserQuestionTool
 import com.aicode.feature.agent.domain.tool.todo.TodoTool
 import com.aicode.feature.agent.domain.tool.subagent.TaskTool
 import com.aicode.feature.agent.domain.tool.subagent.MessageParentTool
+import com.aicode.feature.agent.domain.tool.ui.RenderHtmlTool
 import com.aicode.feature.agent.domain.subagent.SubAgentEventBus
 import com.aicode.feature.agent.domain.todo.TodoSyncGate
 import com.aicode.feature.agent.domain.prompt.SystemPromptProvider
@@ -397,7 +398,8 @@ object AgentModule {
         memoryTool: MemoryTool,
         taskTool: TaskTool,
         messageParentTool: MessageParentTool,
-        browserTool: BrowserTool
+        browserTool: BrowserTool,
+        renderHtmlTool: RenderHtmlTool
     ): ToolRegistry {
         return ToolRegistry().apply {
             register("readFile", readFileTool)
@@ -423,6 +425,7 @@ object AgentModule {
             register("task", taskTool)
             register("messageParent", messageParentTool)
             register("browser", browserTool)
+            register(RenderHtmlTool.TOOL_NAME, renderHtmlTool)
         }
     }
 

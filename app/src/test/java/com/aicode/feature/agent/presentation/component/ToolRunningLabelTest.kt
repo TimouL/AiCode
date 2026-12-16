@@ -112,6 +112,7 @@ class ToolRunningLabelTest {
         assertEquals(R.string.chat_status_updating_goal, toolRunningLabelRes("goalStatus"))
         assertEquals(R.string.chat_status_updating_todo, toolRunningLabelRes("todo"))
         assertEquals(R.string.chat_status_asking_user, toolRunningLabelRes("askUserQuestion"))
+        assertEquals(R.string.chat_status_rendering_html_card, toolRunningLabelRes("renderHtml"))
     }
 
     @Test
@@ -121,7 +122,7 @@ class ToolRunningLabelTest {
             "Bash", "editFile", "writeFile", "readFile", "list", "sendFile", "viewImage",
             "search", "websearch", "webfetch", "browser", "terminal", "Shizuku",
             "askUserQuestion", "todo", "task", "memory", "messageParent",
-            "generateImage", "loadSkill", "planMode", "manageMcp", "goalStatus",
+            "generateImage", "loadSkill", "planMode", "manageMcp", "goalStatus", "renderHtml",
         ).forEach { name ->
             assertNotEquals(name, R.string.chat_status_calling_tool, toolRunningLabelRes(name))
         }

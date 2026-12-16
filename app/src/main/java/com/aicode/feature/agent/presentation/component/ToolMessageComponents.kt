@@ -71,6 +71,9 @@ import com.aicode.core.theme.Radius
 import com.aicode.core.theme.Spacing
 import com.aicode.core.theme.semanticColors
 import com.aicode.feature.agent.domain.session.SessionUseCase
+import com.aicode.feature.agent.domain.tool.ui.HtmlCardSpec
+import com.aicode.feature.agent.domain.tool.ui.RenderHtmlTool
+import com.aicode.feature.agent.domain.tool.ui.parseHtmlCardSpec
 import com.aicode.feature.agent.presentation.AgentUIMessage
 import com.aicode.core.ui.ExpandableChevronIcon
 import compose.icons.FeatherIcons
@@ -87,6 +90,7 @@ import compose.icons.feathericons.Folder
 import compose.icons.feathericons.Globe
 import compose.icons.feathericons.HelpCircle
 import compose.icons.feathericons.Image
+import compose.icons.feathericons.Layers
 import compose.icons.feathericons.MessageSquare
 import compose.icons.feathericons.Search
 import compose.icons.feathericons.Server
@@ -180,6 +184,10 @@ internal fun ToolMessageBody(
                     // 作答后常显问答卡：从工具结果文本还原问题与选择，解析失败回退普通工具行。
                     askUser = if (message.toolName == "askUserQuestion" && !running && !message.isError) {
                         parseAskUserAnswer(message.content)
+                    } else null,
+                    // 交互式 HTML 预览卡片常显在聊天流中，解析失败则退回普通工具行。
+                    htmlCard = if (message.toolName == RenderHtmlTool.TOOL_NAME && !running && !message.isError) {
+                        parseHtmlCardSpec(message.content)
                     } else null,
                     notifications = if (!running) parseToolNotifications(message.content) else emptyList(),
                     hasResult = !running && hasToolResult(message.content)
@@ -439,6 +447,11 @@ internal fun ToolMessageBody(
             Spacer(Modifier.height(Spacing.xs))
             AskUserAnswerCard(answer = answer)
         }
+        // 交互式 HTML 预览卡片常显：页面原型与交互反馈属于主结果，原始参数仍可展开工具行查看。
+        metadata?.htmlCard?.let { card ->
+            Spacer(Modifier.height(Spacing.xs))
+            HtmlPreviewCard(spec = card)
+        }
         if (notifications.isNotEmpty()) {
             Spacer(Modifier.height(Spacing.sm))
             notifications.forEach { ToolNotificationRow(it) }
@@ -460,6 +473,7 @@ private data class ToolMessageMetadata(
     val webSearch: ParsedWebSearchResult?,
     val subAgent: ParsedSubAgentDispatch?,
     val askUser: ParsedAskUserAnswer?,
+    val htmlCard: HtmlCardSpec?,
     val notifications: List<ToolNotificationInfo>,
     val hasResult: Boolean
 )
@@ -638,6 +652,7 @@ private fun toolIcon(toolName: String?): ImageVector = when (toolName?.lowercase
     "managemcp" -> FeatherIcons.Server
     "goalstatus" -> FeatherIcons.Target
     "messageparent" -> FeatherIcons.MessageSquare
+    "renderhtml" -> FeatherIcons.Layers
     else -> FeatherIcons.Tool
 }
 
@@ -701,6 +716,7 @@ internal fun toolRunningLabelRes(toolName: String?, toolArgs: String? = null): I
         "managemcp" -> R.string.chat_status_configuring_mcp
         // 交互与兜底
         "askuserquestion" -> R.string.chat_status_asking_user
+        "renderhtml" -> R.string.chat_status_rendering_html_card
         else -> when {
             name.startsWith("mcp__") -> R.string.chat_status_calling_mcp_tool
             name.startsWith("plugin__") -> R.string.chat_status_calling_plugin_tool
