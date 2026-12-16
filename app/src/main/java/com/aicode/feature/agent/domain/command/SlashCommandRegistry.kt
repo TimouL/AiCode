@@ -21,6 +21,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * 斜杠命令注册表：聚合内置命令（[ActionCommandHandler]）与已启用技能，
@@ -57,6 +59,8 @@ class SlashCommandRegistry @Inject constructor(
     /** `/` 菜单展示的命令列表。 */
     val commands: StateFlow<List<SlashCommand>> = _commands.asStateFlow()
 
+    private val refreshMutex = Mutex()
+
     private val refreshScope = CoroutineScope(
         SupervisorJob() + Dispatchers.IO +
             CoroutineExceptionHandler { _, e ->
@@ -74,20 +78,22 @@ class SlashCommandRegistry @Inject constructor(
     }
 
     /** 重新扫描技能并重建菜单。涉及文件 IO，调用方应在 IO 上下文调用。 */
-    suspend fun refresh(force: Boolean = false) = runInterruptible(Dispatchers.IO) {
-        if (force) skillRepository.refreshDirectoryCache()
-        try {
-            skills = skillRepository.listSkills()
-        } catch (error: IOException) {
-            if (error is InterruptedIOException) throw error
-            skills = emptyList()
-            if (error is RemoteAgentConfigIdentityChangedException) {
-                FileLogger.d(TAG, "斜杠命令技能清单等待连接就绪")
-            } else {
-                FileLogger.w(TAG, "斜杠命令技能清单暂不可用", error)
+    suspend fun refresh(force: Boolean = false) = refreshMutex.withLock {
+        runInterruptible(Dispatchers.IO) {
+            if (force) skillRepository.refreshDirectoryCache()
+            try {
+                skills = skillRepository.listSkills()
+            } catch (error: IOException) {
+                if (error is InterruptedIOException) throw error
+                skills = emptyList()
+                if (error is RemoteAgentConfigIdentityChangedException) {
+                    FileLogger.d(TAG, "斜杠命令技能清单等待连接就绪")
+                } else {
+                    FileLogger.w(TAG, "斜杠命令技能清单暂不可用", error)
+                }
             }
+            _commands.value = buildCommands()
         }
-        _commands.value = buildCommands()
     }
 
     private fun buildCommands(): List<SlashCommand> = buildList {

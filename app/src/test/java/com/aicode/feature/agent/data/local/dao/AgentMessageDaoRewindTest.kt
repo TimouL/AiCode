@@ -12,6 +12,7 @@ import com.aicode.feature.agent.domain.model.id
 import com.aicode.feature.agent.domain.prompt.SystemPromptProvider
 import com.aicode.feature.agent.domain.provider.AIProvider
 import com.aicode.feature.agent.domain.provider.AIResponse
+import com.aicode.feature.agent.domain.provider.AIStreamChunk
 import com.aicode.feature.agent.domain.session.MessagePersistenceUseCase
 import com.aicode.feature.agent.domain.workflow.AgentEvent
 import com.aicode.feature.agent.domain.workflow.ContextCompactor
@@ -23,6 +24,8 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -219,9 +222,9 @@ class AgentMessageDaoRewindTest {
         val editedTail = originalRows.last().copy(content = "updated request")
         val sink = mockk<TurnPersistence>(relaxed = true)
         val provider = summaryProvider()
-        coEvery { provider.complete(any(), any(), any(), any(), any()) } coAnswers {
+        every { provider.completeStream(any(), any(), any(), any(), any(), any()) } returns flow {
             dao.insert(editedTail)
-            AIResponse(SUMMARY, stopReason = "stop")
+            emit(AIStreamChunk.Final(AIResponse(SUMMARY, stopReason = "stop")))
         }
         val events = mutableListOf<AgentEvent>()
         val result = compactor(persistence).compactIfNeeded(
@@ -269,7 +272,9 @@ class AgentMessageDaoRewindTest {
         every { provider.model } returns "summary"
         every { provider.maxOutputTokens } returns 8_000
         every { provider.maxOutputTokens = any() } returns Unit
-        coEvery { provider.complete(any(), any(), any(), any(), any()) } returns AIResponse(SUMMARY, stopReason = "stop")
+        every { provider.completeStream(any(), any(), any(), any(), any(), any()) } returns flowOf(
+            AIStreamChunk.Final(AIResponse(SUMMARY, stopReason = "stop"))
+        )
     }
 
     private companion object {
