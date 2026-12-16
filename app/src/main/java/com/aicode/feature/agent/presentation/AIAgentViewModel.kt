@@ -37,6 +37,7 @@ import com.aicode.feature.agent.domain.container.ExecutionBackendRegistry
 import com.aicode.feature.agent.domain.container.LinuxContainerEngine
 import com.aicode.feature.settings.data.repository.AgentSoundSettingsRepository
 import com.aicode.feature.settings.data.repository.ContainerSettingsRepository
+import com.aicode.feature.settings.data.repository.DEFAULT_COMPACTION_THRESHOLD_PERCENT
 import com.aicode.feature.settings.data.repository.DefaultModelSettingsRepository
 import com.aicode.feature.settings.data.repository.ExecutionModeHolder
 import com.aicode.feature.settings.data.repository.GeneralSettingsRepository
@@ -1695,7 +1696,7 @@ class AIAgentViewModel @Inject constructor(
 
     /** 自动压缩上下文的触发阈值百分比，供上下文占用详情卡实时展示。 */
     val compactionThresholdPercent: StateFlow<Int> = generalSettingsRepository.compactionThresholdPercentFlow
-        .stateIn(viewModelScope, SharingStarted.Eagerly, GeneralSettingsRepository.DEFAULT_COMPACTION_THRESHOLD_PERCENT)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, DEFAULT_COMPACTION_THRESHOLD_PERCENT)
 
     /** 当前会话绑定的 providerId/model（null 表示未绑定，回退全局 active provider）。 */
     val currentSessionProviderModel: StateFlow<Pair<String?, String?>> = currentSessionState

@@ -29,6 +29,9 @@ internal const val DEFAULT_SUBAGENT_MAX_RUNNING = 20
 internal const val MIN_SUBAGENT_MAX_RUNNING = 1
 internal const val MAX_SUBAGENT_MAX_RUNNING = 100
 
+/** 自动压缩阈值默认 85%。 */
+internal const val DEFAULT_COMPACTION_THRESHOLD_PERCENT = 85
+
 /** App 启动（含切换工作区）时进入哪个会话。 */
 enum class StartupSessionMode {
     /** 新开会话：复用当前工作区里还没发过消息的空会话，否则新建。 */
@@ -82,9 +85,6 @@ class GeneralSettingsRepository @Inject constructor(
 
         /** 网络重试次数默认 6，与原硬编码值一致。 */
         const val DEFAULT_MAX_NETWORK_RETRIES = 6
-
-        /** 自动压缩阈值默认 85%。 */
-        const val DEFAULT_COMPACTION_THRESHOLD_PERCENT = 85
 
         /** sendFile 单个文件大小上限默认 100MB，与原硬编码值一致。 */
         const val DEFAULT_SENDFILE_MAX_SIZE_MB = 100
