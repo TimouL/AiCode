@@ -442,14 +442,67 @@ private fun buildTurnPersistentItems(
 /** 超过该长度（字符）的助手正文拆成多条有界 chunk。 */
 private const val CHUNK_SPLIT_THRESHOLD_CHARS = 2_000
 
-/** 每条 chunk 的目标字符预算：正文按 markdown 块打包，单块超出预算（如巨大表格）时
+/** 每条 chunk 的目标字符预算：正文按 markdown 块打包，单块超出预算（如巨型段落）时
  *  按行硬切兜底，保证任意 chunk 高度有界（≈0.5-0.7 屏）。 */
 private const val CHUNK_BUDGET_CHARS = 1_200
 
+/** 中等长度 Markdown 表格保持完整不拆，避免拆碎表头且保证横向滚动列对齐。 */
+private const val MAX_INTACT_TABLE_CHARS = 5_000
+
+/** 超大 Markdown 表格按行切分时每片的目标字符预算（每片都会自动补齐表头与分隔行）。 */
+private const val TABLE_CHUNK_BUDGET_CHARS = 3_000
+
+private val TABLE_SEPARATOR_CELL_REGEX = Regex("^:?-{1,}:?$")
+
+/** 判断单行是否为 GFM 表格分隔行（如 `| --- | :---: | ---: |` 或 `---|---`）。 */
+internal fun isMarkdownTableSeparatorLine(line: String): Boolean {
+    val trimmed = line.trim()
+    if (!trimmed.contains('|') || !trimmed.contains('-')) return false
+    val stripped = trimmed.removePrefix("|").removeSuffix("|")
+    if (stripped.isBlank()) return false
+    val cells = stripped.split('|')
+    return cells.isNotEmpty() && cells.all { cell ->
+        TABLE_SEPARATOR_CELL_REGEX.matches(cell.trim())
+    }
+}
+
+/** 判断文本块是否为合法 GFM Markdown 表格（至少含表头行、分隔行与 1 行数据）。 */
+private fun isMarkdownTableBlock(lines: List<String>): Boolean =
+    lines.size >= 3 &&
+        lines[0].contains('|') &&
+        !isMarkdownTableSeparatorLine(lines[0]) &&
+        isMarkdownTableSeparatorLine(lines[1])
+
+/**
+ * 拆分超大 Markdown 表格：在每个分片顶部保留原始表头与分隔行，
+ * 避免后续分片失去表头语法后退化成原始 `| ... |` 源码。
+ */
+private fun splitMarkdownTableBlock(tableLines: List<String>): List<String> {
+    val header = "${tableLines[0]}\n${tableLines[1]}"
+    val result = ArrayList<String>()
+    val piece = StringBuilder(header)
+    var dataRowCount = 0
+    for (idx in 2 until tableLines.size) {
+        val row = tableLines[idx]
+        if (dataRowCount > 0 && piece.length + 1 + row.length > TABLE_CHUNK_BUDGET_CHARS) {
+            result.add(piece.toString())
+            piece.setLength(0)
+            piece.append(header)
+            dataRowCount = 0
+        }
+        piece.append('\n').append(row)
+        dataRowCount++
+    }
+    if (dataRowCount > 0) {
+        result.add(piece.toString())
+    }
+    return result
+}
+
 /**
  * 长正文拆块：以行为单位识别三类 markdown 块——代码围栏（整段）、表格（连续 | 行，
- * 整表保持完整）、普通段落（以空行分隔），然后按字符预算贪心打包成 chunk。
- * 超预算的单块按行拆分为多个块，宁可打断表格也不让某条 item 无界长高。
+ * 中等表格保持完整，超大表格按行拆分并在各分片自动补齐表头与分隔行）、普通段落（以空行分隔），
+ * 然后按字符预算贪心打包成 chunk。
  */
 internal fun splitLongContent(text: String): List<String> {
     val lines = text.lines()
@@ -496,18 +549,33 @@ internal fun splitLongContent(text: String): List<String> {
     }
     if (rawBlocks.isEmpty()) return listOf(text)
 
-    // 超预算单块（如巨型表格/巨型段落）按行切成预算内的小块，兜底保证有界。
-    // 代码块（``` / ~~~）作为不可分割的语法单元必须保持完整，绝不能按行拆碎，
-    // 否则围栏闭合被破坏，后续片段会退化为普通正文、丢失高亮与复制，HTML 更会被预处理器误清洗。
+    // 超预算单块（如巨型段落）按行切成预算内的小块，兜底保证有界。
+    // 1. 代码块（``` / ~~~）作为不可分割的语法单元必须保持完整，绝不能按行拆碎，
+    //    否则围栏闭合被破坏，后续片段会退化为普通正文、丢失高亮与复制，HTML 更会被预处理器误清洗。
+    // 2. Markdown 表格在 MAX_INTACT_TABLE_CHARS 内保持完整；超出阈值时按数据行拆分，
+    //    并为每个续片补齐表头行 + 分隔行，防止下半段退化为裸 Markdown 源码。
     val blocks = ArrayList<String>()
     for (block in rawBlocks) {
         val isCodeBlock = block.trimStart().let { it.startsWith("```") || it.startsWith("~~~") }
-        if (block.length <= CHUNK_BUDGET_CHARS || isCodeBlock) {
+        if (isCodeBlock) {
+            blocks.add(block)
+            continue
+        }
+        val blockLines = block.lines()
+        if (isMarkdownTableBlock(blockLines)) {
+            if (block.length <= MAX_INTACT_TABLE_CHARS) {
+                blocks.add(block)
+            } else {
+                blocks.addAll(splitMarkdownTableBlock(blockLines))
+            }
+            continue
+        }
+        if (block.length <= CHUNK_BUDGET_CHARS) {
             blocks.add(block)
         } else {
             val piece = StringBuilder()
             var weight = 0
-            for (ln in block.lines()) {
+            for (ln in blockLines) {
                 if (weight > 0 && weight + 1 + ln.length > CHUNK_BUDGET_CHARS) {
                     blocks.add(piece.toString()); piece.setLength(0); weight = 0
                 }
