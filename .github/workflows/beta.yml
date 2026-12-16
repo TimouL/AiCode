@@ -26,6 +26,8 @@ jobs:
   build:
     name: Build Beta APK
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # 滚动更新 beta-latest 预发布 Release 与上传直链 APK 需要写权限
 
     steps:
       - name: Checkout
@@ -34,6 +36,9 @@ jobs:
           # versionCode 由 build.gradle.kts 的 gitCommitCount() 取 git rev-list --count HEAD，
           # 浅克隆（默认 depth=1）会得到 1，必须拉完整历史，否则版本号错乱。
           fetch-depth: 0
+
+      - name: Exclude rolling beta tag from versionName
+        run: git tag -d beta-latest 2>/dev/null || true
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -117,3 +122,35 @@ jobs:
             dist/aicode-universal-beta-*.apk
             dist/aicode-universal-beta-*-mapping.txt
           if-no-files-found: error
+
+      # 同步滚动更新 beta-latest 预发布 Release，直接在 Releases 页面提供无需解压的 .apk 直链下载。
+      - name: Publish Beta Pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="beta-latest"
+          sha7="${GITHUB_SHA::7}"
+          NOTES="自动构建的 Beta 测试包（包名 \`com.aicode.beta\`，可与正式版共存）。
+
+          - Commit: \`${GITHUB_SHA}\`
+          - Workflow Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          git tag -f "$TAG" "$GITHUB_SHA"
+          git push -f origin "refs/tags/$TAG"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            while IFS= read -r asset; do
+              [[ -n "$asset" ]] && gh release delete-asset "$TAG" "$asset" -y
+            done < <(gh release view "$TAG" --json assets --jq '.assets[].name')
+            gh release edit "$TAG" \
+              --title "Beta Latest (${sha7})" \
+              --notes "$NOTES" \
+              --prerelease
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "Beta Latest (${sha7})" \
+              --notes "$NOTES" \
+              --prerelease
+          fi
