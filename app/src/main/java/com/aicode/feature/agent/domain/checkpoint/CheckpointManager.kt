@@ -3,6 +3,7 @@ package com.aicode.feature.agent.domain.checkpoint
 import android.content.Context
 import com.aicode.R
 import com.aicode.core.util.FileLogger
+import com.aicode.core.util.LineDiff
 import com.aicode.feature.agent.data.local.dao.CheckpointDao
 import com.aicode.feature.agent.data.local.entity.CheckpointEntity
 import com.aicode.feature.agent.data.local.entity.CheckpointFileSnapshotEntity
@@ -33,6 +34,41 @@ data class CheckpointRestoreResult(
     val restored: Int,
     val skipped: List<String>
 )
+
+/**
+ * 差异展示行，支持折叠未改动的大段上下文（[isSeparator] 为 true 时渲染为省略分隔行）。
+ */
+data class DiffDisplayLine(
+    val type: LineDiff.LineType,
+    val text: String,
+    val isSeparator: Boolean = false
+)
+
+/**
+ * 从某次检查点起至当前工作区磁盘状态的单文件改动汇总与行级差异。
+ */
+data class CheckpointFileDiff(
+    val filePath: String,
+    val displayPath: String,
+    val changeType: String,
+    val addedLines: Int,
+    val removedLines: Int,
+    val diffLines: List<DiffDisplayLine>,
+    val isIdentical: Boolean = false,
+    val isTooLargeForDiff: Boolean = false,
+    val isTruncated: Boolean = false,
+    val hasExternalConflict: Boolean = false
+)
+
+/** 单文件精准回滚的执行结果。 */
+enum class SingleFileRestoreOutcome {
+    /** 已成功写回快照内容或删除该轮新建的文件。 */
+    RESTORED,
+    /** 磁盘内容存在本会话未见过的外部改动，已保护跳过。 */
+    SKIPPED_CONFLICT,
+    /** 目标检查点或该文件的快照记录不存在。 */
+    NOT_FOUND
+}
 
 @Singleton
 class CheckpointManager @Inject constructor(
@@ -252,6 +288,295 @@ class CheckpointManager @Inject constructor(
     }
 
     /**
+     * 收集 [targetCheckpointId] 及其之后所有检查点中每个受影响文件的**最早**快照。
+     *
+     * 同一个文件在后续轮次可能被多次修改并拍下多份快照；以时间正序取最早一份，
+     * 即代表该文件在 [targetCheckpointId] 之前的原始状态。
+     */
+    private suspend fun collectEarliestSnapshots(
+        sessionId: String,
+        targetCheckpointId: String
+    ): List<CheckpointFileSnapshotEntity> {
+        val allCheckpoints = checkpointDao.getCheckpointsForSession(sessionId)
+        val targetIndex = allCheckpoints.indexOfFirst { it.id == targetCheckpointId }
+        if (targetIndex == -1) return emptyList()
+
+        val earliestByPath = LinkedHashMap<String, CheckpointFileSnapshotEntity>()
+        for (cp in allCheckpoints.subList(targetIndex, allCheckpoints.size)) {
+            val snapshots = checkpointDao.getFileSnapshotsForCheckpoint(cp.id)
+            for (snapshot in snapshots) {
+                if (snapshot.changeType == DETACHED_FILE_SNAPSHOT) continue
+                earliestByPath.putIfAbsent(snapshot.filePath, snapshot)
+            }
+        }
+        return earliestByPath.values.toList()
+    }
+
+    /**
+     * 计算从 [targetCheckpointId] 起至当前磁盘状态的逐文件变更摘要与行级 Diff。
+     *
+     * 仅做只读扫描，不修改工作区文件；对大文件或二进制文件自动跳过 LCS 避免卡顿或 OOM，
+     * 但仍将其列入结果供用户按文件还原。
+     */
+    suspend fun getCheckpointFileDiffs(
+        sessionId: String,
+        targetCheckpointId: String
+    ): List<CheckpointFileDiff> = withContext(Dispatchers.IO) {
+        val snapshots = collectEarliestSnapshots(sessionId, targetCheckpointId)
+        if (snapshots.isEmpty()) return@withContext emptyList()
+
+        snapshots.map { snapshot -> buildFileDiff(sessionId, snapshot) }
+    }
+
+    /**
+     * 将 [targetCheckpointId] 及之后受影响的单个文件精准还原到检查点前状态，
+     * 不影响同一轮次中的其他文件，也不截断对话历史。
+     *
+     * 并发保护语义与 [restoreCodeToCheckpoint] 完全一致：MODIFY 文件若检测到
+     * 本会话未见过的外部改动，返回 [SingleFileRestoreOutcome.SKIPPED_CONFLICT]。
+     */
+    suspend fun restoreSingleFile(
+        sessionId: String,
+        targetCheckpointId: String,
+        filePath: String
+    ): SingleFileRestoreOutcome = withContext(Dispatchers.IO) {
+        val snapshot = collectEarliestSnapshots(sessionId, targetCheckpointId)
+            .firstOrNull { it.filePath == filePath }
+            ?: return@withContext SingleFileRestoreOutcome.NOT_FOUND
+
+        val displayPath = fileAccess.toDisplayPath(snapshot.filePath)
+        when (snapshot.changeType) {
+            "MODIFY" -> {
+                val snapshotFile = File(baseCheckpointDir, snapshot.snapshotRelativePath)
+                if (!snapshotFile.exists()) return@withContext SingleFileRestoreOutcome.NOT_FOUND
+
+                val currentFp = runCatching { fileAccess.fingerprint(snapshot.filePath) }
+                    .onFailure { FileLogger.w(TAG, "无法计算当前指纹，按未知版本放行: $displayPath", it) }
+                    .getOrNull()
+                val knownFp = versions.get(sessionId, displayPath)
+                if (currentFp != null && knownFp != null && currentFp != knownFp) {
+                    FileLogger.w(TAG, "单文件还原跳过（存在外部改动）: $displayPath")
+                    return@withContext SingleFileRestoreOutcome.SKIPPED_CONFLICT
+                }
+
+                val snapshotContent = snapshotFile.readText(Charsets.UTF_8)
+                fileLock.withLock(displayPath) {
+                    fileAccess.writeFile(snapshot.filePath, snapshotContent, overwrite = true)
+                }
+                fileAccess.fingerprint(snapshot.filePath)
+                    ?.let { versions.recordExternal(displayPath, it) }
+                FileLogger.i(TAG, "单文件还原覆盖: cp=$targetCheckpointId path=$displayPath")
+                SingleFileRestoreOutcome.RESTORED
+            }
+            "CREATE" -> {
+                if (fileAccess.exists(snapshot.filePath)) {
+                    fileLock.withLock(displayPath) {
+                        fileAccess.delete(snapshot.filePath)
+                    }
+                    versions.forget(sessionId, displayPath)
+                    FileLogger.i(TAG, "单文件还原删除: cp=$targetCheckpointId path=$displayPath")
+                }
+                SingleFileRestoreOutcome.RESTORED
+            }
+            else -> SingleFileRestoreOutcome.NOT_FOUND
+        }
+    }
+
+    private suspend fun buildFileDiff(
+        sessionId: String,
+        snapshot: CheckpointFileSnapshotEntity
+    ): CheckpointFileDiff {
+        val displayPath = fileAccess.toDisplayPath(snapshot.filePath)
+        val existsNow = runCatching { fileAccess.exists(snapshot.filePath) }.getOrDefault(false)
+
+        if (snapshot.changeType == "CREATE") {
+            if (!existsNow) {
+                return CheckpointFileDiff(
+                    filePath = snapshot.filePath,
+                    displayPath = displayPath,
+                    changeType = "CREATE",
+                    addedLines = 0,
+                    removedLines = 0,
+                    diffLines = emptyList(),
+                    isIdentical = true
+                )
+            }
+            val currentBytes = try {
+                fileAccess.readBytes(snapshot.filePath, MAX_DIFF_BYTES)
+            } catch (_: FileReadTooLargeException) {
+                return CheckpointFileDiff(
+                    filePath = snapshot.filePath,
+                    displayPath = displayPath,
+                    changeType = "CREATE",
+                    addedLines = 0,
+                    removedLines = 0,
+                    diffLines = emptyList(),
+                    isTooLargeForDiff = true
+                )
+            } catch (_: Exception) {
+                return CheckpointFileDiff(
+                    filePath = snapshot.filePath,
+                    displayPath = displayPath,
+                    changeType = "CREATE",
+                    addedLines = 0,
+                    removedLines = 0,
+                    diffLines = emptyList(),
+                    isTooLargeForDiff = true
+                )
+            }
+            if (isLikelyBinary(currentBytes)) {
+                return CheckpointFileDiff(
+                    filePath = snapshot.filePath,
+                    displayPath = displayPath,
+                    changeType = "CREATE",
+                    addedLines = 0,
+                    removedLines = 0,
+                    diffLines = emptyList(),
+                    isTooLargeForDiff = true
+                )
+            }
+            val newText = String(currentBytes, Charsets.UTF_8)
+            val lines = if (newText.isEmpty()) emptyList() else newText.split("\n")
+            val truncated = lines.size > MAX_DIFF_LINES
+            val displayLines = lines.take(MAX_DIFF_LINES).map {
+                DiffDisplayLine(LineDiff.LineType.ADD, it)
+            }
+            return CheckpointFileDiff(
+                filePath = snapshot.filePath,
+                displayPath = displayPath,
+                changeType = "CREATE",
+                addedLines = lines.size,
+                removedLines = 0,
+                diffLines = displayLines,
+                isTruncated = truncated
+            )
+        }
+
+        // MODIFY
+        val currentFp = if (existsNow) {
+            runCatching { fileAccess.fingerprint(snapshot.filePath) }.getOrNull()
+        } else null
+        val knownFp = versions.get(sessionId, displayPath)
+        val hasConflict = currentFp != null && knownFp != null && currentFp != knownFp
+
+        val snapshotFile = File(baseCheckpointDir, snapshot.snapshotRelativePath)
+        if (!snapshotFile.exists() || snapshotFile.length() > MAX_DIFF_BYTES) {
+            return CheckpointFileDiff(
+                filePath = snapshot.filePath,
+                displayPath = displayPath,
+                changeType = "MODIFY",
+                addedLines = 0,
+                removedLines = 0,
+                diffLines = emptyList(),
+                isTooLargeForDiff = true,
+                hasExternalConflict = hasConflict
+            )
+        }
+        val oldBytes = snapshotFile.readBytes()
+        if (isLikelyBinary(oldBytes)) {
+            return CheckpointFileDiff(
+                filePath = snapshot.filePath,
+                displayPath = displayPath,
+                changeType = "MODIFY",
+                addedLines = 0,
+                removedLines = 0,
+                diffLines = emptyList(),
+                isTooLargeForDiff = true,
+                hasExternalConflict = hasConflict
+            )
+        }
+        val oldText = String(oldBytes, Charsets.UTF_8)
+
+        if (!existsNow) {
+            val oldLines = if (oldText.isEmpty()) emptyList() else oldText.split("\n")
+            val truncated = oldLines.size > MAX_DIFF_LINES
+            return CheckpointFileDiff(
+                filePath = snapshot.filePath,
+                displayPath = displayPath,
+                changeType = "MODIFY",
+                addedLines = 0,
+                removedLines = oldLines.size,
+                diffLines = oldLines.take(MAX_DIFF_LINES).map {
+                    DiffDisplayLine(LineDiff.LineType.REMOVE, it)
+                },
+                isTruncated = truncated,
+                hasExternalConflict = hasConflict
+            )
+        }
+
+        val currentBytes = try {
+            fileAccess.readBytes(snapshot.filePath, MAX_DIFF_BYTES)
+        } catch (_: Exception) {
+            return CheckpointFileDiff(
+                filePath = snapshot.filePath,
+                displayPath = displayPath,
+                changeType = "MODIFY",
+                addedLines = 0,
+                removedLines = 0,
+                diffLines = emptyList(),
+                isTooLargeForDiff = true,
+                hasExternalConflict = hasConflict
+            )
+        }
+        if (isLikelyBinary(currentBytes)) {
+            return CheckpointFileDiff(
+                filePath = snapshot.filePath,
+                displayPath = displayPath,
+                changeType = "MODIFY",
+                addedLines = 0,
+                removedLines = 0,
+                diffLines = emptyList(),
+                isTooLargeForDiff = true,
+                hasExternalConflict = hasConflict
+            )
+        }
+
+        val newText = String(currentBytes, Charsets.UTF_8)
+        if (oldText == newText) {
+            return CheckpointFileDiff(
+                filePath = snapshot.filePath,
+                displayPath = displayPath,
+                changeType = "MODIFY",
+                addedLines = 0,
+                removedLines = 0,
+                diffLines = emptyList(),
+                isIdentical = true,
+                hasExternalConflict = hasConflict
+            )
+        }
+
+        val oldLineCount = oldText.count { it == '\n' } + 1
+        val newLineCount = newText.count { it == '\n' } + 1
+        if (oldLineCount.toLong() * newLineCount.toLong() > MAX_LCS_CELLS) {
+            return CheckpointFileDiff(
+                filePath = snapshot.filePath,
+                displayPath = displayPath,
+                changeType = "MODIFY",
+                addedLines = (newLineCount - oldLineCount).coerceAtLeast(0),
+                removedLines = (oldLineCount - newLineCount).coerceAtLeast(0),
+                diffLines = emptyList(),
+                isTooLargeForDiff = true,
+                hasExternalConflict = hasConflict
+            )
+        }
+
+        val rawDiff = LineDiff.diff(oldText, newText)
+        val added = rawDiff.count { it.type == LineDiff.LineType.ADD }
+        val removed = rawDiff.count { it.type == LineDiff.LineType.REMOVE }
+        val (collapsed, truncated) = collapseDiffContext(rawDiff)
+        return CheckpointFileDiff(
+            filePath = snapshot.filePath,
+            displayPath = displayPath,
+            changeType = "MODIFY",
+            addedLines = added,
+            removedLines = removed,
+            diffLines = collapsed,
+            isTruncated = truncated,
+            hasExternalConflict = hasConflict
+        )
+    }
+
+    /**
      * 删除 Session 关联的所有 Checkpoint 快照与记录
      */
     suspend fun clearSessionCheckpoints(sessionId: String) = withContext(Dispatchers.IO) {
@@ -264,10 +589,64 @@ class CheckpointManager @Inject constructor(
         }
     }
 
-    private companion object {
-        const val TAG = "CheckpointManager"
+    companion object {
+        private const val TAG = "CheckpointManager"
 
         // 与 RemoteSftpFileAccess 的远程整文件上限一致：8 MiB。
-        const val MAX_SNAPSHOT_BYTES = 8L * 1024 * 1024
+        private const val MAX_SNAPSHOT_BYTES = 8L * 1024 * 1024
+
+        // 单文件逐行 Diff 读取上限：512 KiB。
+        private const val MAX_DIFF_BYTES = 512L * 1024
+
+        // LCS DP 矩阵上限（约 400,000 格 ≈ 1.6 MB），防止大文件触发 OOM 或主线程外长时间计算。
+        private const val MAX_LCS_CELLS = 400_000L
+
+        private const val DIFF_CONTEXT_LINES = 3
+        private const val MAX_DIFF_LINES = 200
+
+        internal fun isLikelyBinary(bytes: ByteArray): Boolean {
+            val checkLen = minOf(bytes.size, 8192)
+            for (i in 0 until checkLen) {
+                if (bytes[i] == 0.toByte()) return true
+            }
+            return false
+        }
+
+        /**
+         * 将完整行级 Diff 折叠为仅保留改动行及其前后 [contextLines] 行上下文的紧凑视图，
+         * 被折叠的间隔以 `isSeparator = true` 的省略行标记，最多输出 [maxLines] 行。
+         */
+        internal fun collapseDiffContext(
+            lines: List<LineDiff.DiffLine>,
+            contextLines: Int = DIFF_CONTEXT_LINES,
+            maxLines: Int = MAX_DIFF_LINES
+        ): Pair<List<DiffDisplayLine>, Boolean> {
+            if (lines.isEmpty()) return emptyList<DiffDisplayLine>() to false
+            val keep = BooleanArray(lines.size)
+            for (i in lines.indices) {
+                if (lines[i].type != LineDiff.LineType.CONTEXT) {
+                    val start = (i - contextLines).coerceAtLeast(0)
+                    val end = (i + contextLines).coerceAtMost(lines.lastIndex)
+                    for (k in start..end) keep[k] = true
+                }
+            }
+
+            val out = ArrayList<DiffDisplayLine>(minOf(lines.size, maxLines))
+            var skipping = false
+            for (i in lines.indices) {
+                if (keep[i]) {
+                    if (skipping && out.isNotEmpty()) {
+                        if (out.size >= maxLines) return out to true
+                        out.add(DiffDisplayLine(LineDiff.LineType.CONTEXT, "...", isSeparator = true))
+                    }
+                    skipping = false
+                    if (out.size >= maxLines) return out to true
+                    out.add(DiffDisplayLine(lines[i].type, lines[i].text))
+                } else {
+                    skipping = true
+                }
+            }
+            return out to false
+        }
     }
 }

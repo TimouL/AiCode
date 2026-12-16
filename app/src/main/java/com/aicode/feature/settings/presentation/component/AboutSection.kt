@@ -151,10 +151,10 @@ internal fun AboutSection(
                 trailing = {
                     Text(
                         text = stringResource(
-                            if (updateCheckChannel == UpdateChannel.STABLE) {
-                                R.string.update_channel_stable
-                            } else {
-                                R.string.update_channel_latest
+                            when (updateCheckChannel) {
+                                UpdateChannel.STABLE -> R.string.update_channel_stable
+                                UpdateChannel.LATEST -> R.string.update_channel_latest
+                                UpdateChannel.BETA -> R.string.update_channel_beta
                             }
                         ),
                         style = MaterialTheme.typography.bodyMedium,
@@ -317,7 +317,8 @@ private fun UpdateChannelSheet(
 
             listOf(
                 UpdateChannel.STABLE to stringResource(R.string.update_channel_stable),
-                UpdateChannel.LATEST to stringResource(R.string.update_channel_latest)
+                UpdateChannel.LATEST to stringResource(R.string.update_channel_latest),
+                UpdateChannel.BETA to stringResource(R.string.update_channel_beta)
             ).forEach { (channel, label) ->
                 val selected = channel == current
                 Surface(
@@ -342,10 +343,10 @@ private fun UpdateChannelSheet(
                             )
                             Text(
                                 text = stringResource(
-                                    if (channel == UpdateChannel.STABLE) {
-                                        R.string.update_channel_stable_desc
-                                    } else {
-                                        R.string.update_channel_latest_desc
+                                    when (channel) {
+                                        UpdateChannel.STABLE -> R.string.update_channel_stable_desc
+                                        UpdateChannel.LATEST -> R.string.update_channel_latest_desc
+                                        UpdateChannel.BETA -> R.string.update_channel_beta_desc
                                     }
                                 ),
                                 style = MaterialTheme.typography.bodySmall,

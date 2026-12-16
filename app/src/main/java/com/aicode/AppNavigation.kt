@@ -1303,7 +1303,7 @@ fun AppNavigation(
         UpdateCheckDialog(
             state = updateCheckState,
             currentVersion = version,
-            canInstallInApp = settingsViewModel.inAppInstallSupported,
+            canInstallInApp = settingsViewModel.canInstallUpdateInApp(updateCheckState),
             onDismiss = { settingsViewModel.dismissUpdateCheck() },
             onOpenRelease = { tag ->
                 openUrl(context, githubReleaseUrl(tag))

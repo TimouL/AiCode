@@ -68,7 +68,9 @@ internal fun AppPermissionsSection(
     shizukuState: ShizukuState,
     onRequestShizukuPermission: () -> Unit,
     onOpenShizuku: () -> Unit,
-    onRefreshShizuku: () -> Unit
+    onRefreshShizuku: () -> Unit,
+    hasOpenLocalTerminals: () -> Boolean = { false },
+    onResetLocalTerminals: () -> Unit = {}
 ) {
     val context = LocalContext.current
 
@@ -78,6 +80,7 @@ internal fun AppPermissionsSection(
     var overlayAllowed by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
 
     var showStorageDeniedDialog by remember { mutableStateOf(false) }
+    var showResetTerminalsDialog by remember { mutableStateOf(false) }
 
     // 从系统权限设置页返回时刷新状态。
     LifecycleResumeEffect(Unit) {
@@ -237,6 +240,7 @@ internal fun AppPermissionsSection(
                     val next = !rootMode
                     RootModeStore.setEnabled(context, next)
                     rootMode = next
+                    if (hasOpenLocalTerminals()) showResetTerminalsDialog = true
                 },
                 trailing = {
                     AppSwitch(
@@ -244,11 +248,35 @@ internal fun AppPermissionsSection(
                         onCheckedChange = { next ->
                             RootModeStore.setEnabled(context, next)
                             rootMode = next
+                            if (hasOpenLocalTerminals()) showResetTerminalsDialog = true
                         }
                     )
                 }
             )
         }
+    }
+
+    if (showResetTerminalsDialog) {
+        AlertDialog(
+            onDismissRequest = { showResetTerminalsDialog = false },
+            title = { Text(stringResource(R.string.settings_root_mode_reset_title)) },
+            text = { Text(stringResource(R.string.settings_root_mode_reset_message)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onResetLocalTerminals()
+                        showResetTerminalsDialog = false
+                    }
+                ) {
+                    Text(stringResource(R.string.settings_root_mode_reset_confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetTerminalsDialog = false }) {
+                    Text(stringResource(R.string.about_later))
+                }
+            }
+        )
     }
 
     if (showStorageDeniedDialog) {

@@ -1,6 +1,7 @@
 package com.aicode.feature.agent.presentation
 
 import androidx.compose.runtime.Immutable
+import com.aicode.feature.agent.domain.checkpoint.CheckpointFileDiff
 import com.aicode.feature.agent.domain.model.AgentImage
 import com.aicode.feature.agent.domain.model.ChatSession
 import com.aicode.feature.agent.domain.model.GoalStatus
@@ -309,6 +310,28 @@ fun CharSequence.hasVisibleContent(): Boolean {
  */
 @Immutable
 data class RunningToolOutput(val messageId: String, val text: String, val toolName: String = "", val toolArgs: String = "")
+
+/** 运行中子代理的精简状态摘要，供主会话输入框上方的状态提示条聚合展示。 */
+data class RunningSubAgentSummary(
+    val sessionId: String,
+    val title: String,
+    val subagentType: String?,
+    val activeToolName: String?,
+    val startedAt: Long
+)
+
+/** 某轮检查点文件改动审阅与按文件回滚面板的 UI 状态。 */
+@Immutable
+data class CheckpointDiffSheetState(
+    val sessionId: String,
+    val checkpointId: String?,
+    val promptSnippet: String,
+    val loading: Boolean = true,
+    val files: List<CheckpointFileDiff> = emptyList(),
+    val restoringFilePath: String? = null,
+    val statusMessage: String? = null,
+    val isError: Boolean = false
+)
 
 data class QueuedRequest(
     val id: String,

@@ -8,9 +8,9 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import org.json.JSONObject
 
-/** 更新通道：稳定版（仅正式版）/ 最新版（含预览版）。 */
+/** 更新通道：稳定版（仅正式版）/ 最新版（含 RC 预览版）/ Beta 滚动版（追踪 beta-latest）。 */
 enum class UpdateChannel {
-    STABLE, LATEST
+    STABLE, LATEST, BETA
 }
 
 /**
@@ -31,11 +31,11 @@ class UpdateCheckSettingsRepository @Inject constructor(
             prefs.edit().putBoolean(KEY_ENABLED, value).apply()
         }
 
-    /** 更新通道，默认稳定版。 */
+    /** 更新通道：Beta 变体默认追踪 BETA 滚动版，正式版默认稳定版。 */
     var channel: UpdateChannel
         get() = prefs.getString(KEY_CHANNEL, null)
             ?.let { runCatching { UpdateChannel.valueOf(it) }.getOrNull() }
-            ?: UpdateChannel.STABLE
+            ?: if (context.packageName.endsWith(".beta")) UpdateChannel.BETA else UpdateChannel.STABLE
         set(value) {
             prefs.edit().putString(KEY_CHANNEL, value.name).apply()
         }

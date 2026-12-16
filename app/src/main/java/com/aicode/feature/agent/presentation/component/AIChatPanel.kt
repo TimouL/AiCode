@@ -306,6 +306,7 @@ fun AIChatPanel(
     val isCancelling by viewModel.isCancelling.collectAsStateWithLifecycle()
     val targetRewindMessageId by viewModel.targetRewindMessageId.collectAsStateWithLifecycle()
     val rewindConflicts by viewModel.rewindConflicts.collectAsStateWithLifecycle()
+    val checkpointDiffState by viewModel.checkpointDiffState.collectAsStateWithLifecycle()
     val providers = (settingsViewModel?.providers?.collectAsStateWithLifecycle()?.value ?: emptyList()).filter { it.isEnabled }
     val modelMetadata = settingsViewModel?.modelMetadata?.collectAsStateWithLifecycle()?.value.orEmpty()
     val sessionProviderModel by viewModel.currentSessionProviderModel.collectAsStateWithLifecycle()
@@ -1589,7 +1590,18 @@ fun AIChatPanel(
             }
 
             val backgroundTasks by viewModel.runningBackgroundTasks.collectAsStateWithLifecycle()
-            BackgroundTasksBanner(backgroundTasks = backgroundTasks)
+            val runningSubAgents by viewModel.runningSubAgents.collectAsStateWithLifecycle()
+            BackgroundTasksBanner(
+                backgroundTasks = backgroundTasks,
+                runningSubAgents = runningSubAgents,
+                onOpenBackgroundTask = { tabId ->
+                    viewModel.activateBackgroundTask(tabId)
+                    onNavigateToTerminal()
+                },
+                onStopBackgroundTask = { viewModel.stopBackgroundTask(it) },
+                onOpenSubAgent = { viewModel.selectSession(it) },
+                onStopSubAgent = { viewModel.stopAgentSession(it) }
+            )
 
             ChatInputBar(
                 value = inputText,
@@ -1768,7 +1780,20 @@ fun AIChatPanel(
                             viewModel.updateAttachmentDraft(attachments.map { it.toPendingAttachment() })
                         }
                     },
-                    onDismissRequest = { viewModel.dismissRewindMenu() }
+                    onDismissRequest = { viewModel.dismissRewindMenu() },
+                    onInspectChanges = {
+                        viewModel.openCheckpointDiff(targetId, targetMsg?.content ?: "")
+                    }
+                )
+            }
+
+            checkpointDiffState?.let { diffState ->
+                CheckpointDiffBottomSheet(
+                    state = diffState,
+                    onRestoreFile = { filePath ->
+                        viewModel.restoreSingleCheckpointFile(filePath)
+                    },
+                    onDismissRequest = { viewModel.dismissCheckpointDiff() }
                 )
             }
 

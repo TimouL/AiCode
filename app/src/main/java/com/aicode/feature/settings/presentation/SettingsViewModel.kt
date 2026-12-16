@@ -425,12 +425,14 @@ class SettingsViewModel @Inject constructor(
     private val apkVerifier: ApkVerifier,
     private val providerDashboardRunner: ProviderDashboardRunner,
     private val terminalSettingsRepository: TerminalSettingsRepository,
+    private val terminalSessionManager: com.aicode.feature.terminal.domain.TerminalSessionManager,
     private val proxySettingsRepository: ProxySettingsRepository,
     private val lspLocalRuntime: LspLocalRuntime
 ) : ViewModel() {
     private companion object {
         /** 正式包的 applicationId：只有它能应用内覆盖安装 GitHub Releases 里的包。 */
         const val RELEASE_APPLICATION_ID = "com.aicode"
+        const val BETA_APPLICATION_ID = "com.aicode.beta"
         const val CALLS_PAGE_SIZE = 10
         const val STATS_PAGE_SIZE = 5
         /** 背景透明度停止拖动后的落盘延迟。 */
@@ -2034,12 +2036,32 @@ class SettingsViewModel @Inject constructor(
     }
 
     /**
-     * 应用内安装是否可用：只对正式包开放。beta/debug 变体的 applicationId 带后缀
-     * （`com.aicode.beta` / `com.aicode.debug`），装 GitHub 上的正式包等于「装上第二个 App」，
-     * 包名自检也会把它拦下——索性不给下载入口，省掉一次十几 MB 的白下载。
+     * 当前更新状态是否允许应用内安装：
+     * - 正式包（`com.aicode`）允许安装非 `beta-latest` 的正式/RC 更新包；
+     * - Beta 包（`com.aicode.beta`）允许安装 `beta-latest` 滚动更新包（同包名）；
+     * - debug 变体或跨变体更新一律走浏览器下载，避免装成第二个 App 或包名自检失败白下十几 MB。
      */
     val inAppInstallSupported: Boolean
-        get() = context.packageName == RELEASE_APPLICATION_ID
+        get() = canInstallUpdateInApp(_updateCheckState.value)
+
+    fun canInstallUpdateInApp(state: UpdateCheckUiState): Boolean {
+        val latestTag = when (state) {
+            is UpdateCheckUiState.NewVersion -> state.latestTag
+            is UpdateCheckUiState.Downloading -> state.latestTag
+            is UpdateCheckUiState.ReadyToInstall -> state.previous.latestTag
+            is UpdateCheckUiState.DownloadFailed -> state.previous.latestTag
+            else -> null
+        }
+        val isBetaTarget = latestTag.equals(
+            com.aicode.feature.settings.data.remote.BETA_ROLLING_TAG,
+            ignoreCase = true
+        )
+        return when (context.packageName) {
+            RELEASE_APPLICATION_ID -> !isBetaTarget
+            BETA_APPLICATION_ID -> isBetaTarget
+            else -> false
+        }
+    }
 
     /**
      * 下载并安装（更新弹窗主按钮）。
@@ -2181,6 +2203,12 @@ class SettingsViewModel @Inject constructor(
         updateCheckSettingsRepository.downloadMirror = mirror
         _updateCheckMirror.value = updateCheckSettingsRepository.downloadMirror
     }
+
+    /** 当前是否有已打开的本地终端会话（切换 Root 模式后提示重置）。 */
+    fun hasOpenLocalTerminals(): Boolean = terminalSessionManager.hasOpenLocalTabs()
+
+    /** 重置全部本地用户/AI 终端，使新切换的 Root 模式立即对新终端生效。 */
+    fun resetLocalTerminals(): Int = terminalSessionManager.resetLocalTabs()
 
     private fun currentVersionName(): String = runCatching {
         context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "unknown"

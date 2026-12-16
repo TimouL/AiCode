@@ -169,7 +169,15 @@
     <string name="settings_root_mode">Root access</string>
     <string name="settings_root_mode_desc">When enabled, the container is launched by su, so every AI/terminal operation runs as host uid=0 and can read/write /data and /system directly. Requires Magisk / KernelSU / APatch with superuser granted to this app.</string>
     <string name="settings_root_mode_probing">Requesting root… approve the Magisk prompt</string>
+    <string name="settings_root_mode_reset_title">Reset open local terminals?</string>
+    <string name="settings_root_mode_reset_message">Root access mode changed. Existing local terminal sessions keep their previous privilege level until recreated. Close and reset open local terminal tabs now?</string>
+    <string name="settings_root_mode_reset_confirm">Reset terminals</string>
     <string name="chat_bg_tasks_running">%1$d background tasks running · %2$s</string>
+    <string name="chat_subagents_running">%1$d sub-agents running · %2$s</string>
+    <string name="chat_bg_combined_running">%1$d sub-agents · %2$d background tasks running · %3$s</string>
+    <string name="chat_subagent_calling_tool">Calling %1$s</string>
+    <string name="chat_bg_stop_subagent">Stop sub-agent</string>
+    <string name="chat_bg_stop_task">Stop background task</string>
     <string name="settings_backup">Backup &amp; Restore</string>
     <string name="settings_sponsor">Sponsor</string>
     <string name="settings_about">About</string>
@@ -706,6 +714,8 @@
     <string name="update_channel_stable_desc">Stable releases only</string>
     <string name="update_channel_latest">Preview</string>
     <string name="update_channel_latest_desc">Also detects pre-releases (RC)</string>
+    <string name="update_channel_beta">Beta (Rolling)</string>
+    <string name="update_channel_beta_desc">Tracks the latest main development build (beta-latest)</string>
     <string name="about_no_changelog">No changelog available</string>
     <string name="about_update_mirror">Download mirror</string>
     <string name="about_update_mirror_desc">Speeds up update downloads; leave empty to use GitHub directly</string>
@@ -1139,6 +1149,27 @@
     <!-- Checkpoint & Rewind -->
     <string name="checkpoint_rewind_title">Checkpoint &amp; Rewind</string>
     <string name="checkpoint_target_prompt">Target message: %1$s</string>
+    <string name="checkpoint_inspect_diff">Inspect diff &amp; revert files</string>
+    <string name="checkpoint_inspect_diff_desc">Preview per-file line diffs and undo individual files selectively</string>
+    <string name="checkpoint_diff_title">File Changes &amp; Selective Revert</string>
+    <string name="checkpoint_diff_loading">Calculating file diffs…</string>
+    <string name="checkpoint_diff_empty">No tracked file changes after this checkpoint</string>
+    <string name="checkpoint_diff_summary_files">%1$d files changed</string>
+    <string name="checkpoint_diff_badge_create">NEW</string>
+    <string name="checkpoint_diff_badge_modify">MOD</string>
+    <string name="checkpoint_diff_badge_restored">Reverted</string>
+    <string name="checkpoint_diff_revert_action">Revert</string>
+    <string name="checkpoint_diff_revert_confirm_title">Revert this file?</string>
+    <string name="checkpoint_diff_revert_confirm_modify">Overwrite %1$s with its snapshot from before this turn? Other files and conversation history remain untouched.</string>
+    <string name="checkpoint_diff_revert_confirm_create">Delete %1$s created in this turn? Other files and conversation history remain untouched.</string>
+    <string name="checkpoint_diff_revert_success">Reverted %1$s</string>
+    <string name="checkpoint_diff_revert_conflict">Skipped %1$s: external edits detected since last read</string>
+    <string name="checkpoint_diff_revert_failed">Unable to revert %1$s (snapshot unavailable)</string>
+    <string name="checkpoint_diff_external_conflict">External edits</string>
+    <string name="checkpoint_diff_identical_hint">Disk content already matches the checkpoint snapshot.</string>
+    <string name="checkpoint_diff_too_large_short">Large / binary</string>
+    <string name="checkpoint_diff_too_large_hint">Line diff preview skipped because the file is large or binary. You can still tap Revert to restore the snapshot.</string>
+    <string name="checkpoint_diff_truncated_hint">Diff truncated to first 200 lines</string>
     <string name="checkpoint_restore_code_and_conversation">Restore code and conversation</string>
     <string name="checkpoint_restore_code_and_conversation_desc">Revert both code and conversation before this checkpoint</string>
     <string name="checkpoint_restore_conversation">Restore conversation only</string>
@@ -2111,6 +2142,7 @@
 
     <!-- Terminal -->
     <string name="terminal_title">Terminal</string>
+    <string name="terminal_root_badge">ROOT</string>
     <string name="terminal_prepare_error_unknown">Unknown error</string>
     <string name="terminal_start_failed">Cannot start terminal:\n%1$s</string>
     <string name="terminal_backend_unsupported">Terminal is not supported by execution backend "%1$s"</string>

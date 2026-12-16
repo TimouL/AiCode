@@ -112,6 +112,23 @@ class TerminalSessionManager @Inject constructor(
     fun hasBackgroundTabs(): Boolean =
         _tabs.value.any { it.isBackground && it.runState is RunState.Running }
 
+    /** 是否存在未关闭的本地用户/AI 终端标签（不含插件私有标签）。 */
+    fun hasOpenLocalTabs(): Boolean =
+        _tabs.value.any { it.ownerPluginId == null }
+
+    /**
+     * 关闭全部本地用户/AI 终端标签（供切换 Root 模式后一键重置生效）。
+     * 插件自管的后台标签不在此范围内，避免打断插件子进程。
+     */
+    fun resetLocalTabs(): Int {
+        val targets = _tabs.value.filter { it.ownerPluginId == null }.map { it.id }
+        var closed = 0
+        for (id in targets) {
+            if (closeTab(id)) closed++
+        }
+        return closed
+    }
+
     /** 终端页进入时调用：该工作区没有用户标签则建一个交互 shell。幂等；不会把插件标签设为当前。 */
     suspend fun ensureInitialTab(workspace: Workspace? = null) {
         val target = workspace ?: resolveWorkspace()
@@ -159,7 +176,8 @@ class TerminalSessionManager @Inject constructor(
                 client = client,
                 workspaceRef = workspaceRef,
                 workspacePath = workspacePath,
-                runState = RunState.Running
+                runState = RunState.Running,
+                isRootMode = com.aicode.core.root.RootModeStore.isEnabled(appContext)
             )
         )
         setActive(workspaceRef, id)
@@ -239,7 +257,8 @@ class TerminalSessionManager @Inject constructor(
                 client = client,
                 workspaceRef = workspaceRef,
                 workspacePath = workspacePath,
-                runState = RunState.Running
+                runState = RunState.Running,
+                isRootMode = com.aicode.core.root.RootModeStore.isEnabled(appContext)
             )
         )
         // 后台命令不抢占当前标签焦点：仅当该工作区没有活动标签时才设为当前。

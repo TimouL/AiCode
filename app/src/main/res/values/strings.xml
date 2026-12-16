@@ -169,7 +169,15 @@
     <string name="settings_root_mode">Root 权限</string>
     <string name="settings_root_mode_desc">开启后容器由 su 拉升的 proot 启动，AI 与终端的所有操作都以宿主 uid=0 执行，可直接读写 /data、/system；需先安装 Magisk / KernelSU / APatch 并授予本应用超级用户权限</string>
     <string name="settings_root_mode_probing">正在申请 root 授权…（请在 Magisk 弹窗中允许）</string>
+    <string name="settings_root_mode_reset_title">重置已打开的本地终端？</string>
+    <string name="settings_root_mode_reset_message">Root 权限状态已变更。当前已有正在运行的本地终端会话，新权限模式只对新打开的终端生效，是否立即关闭并重置这些终端标签？</string>
+    <string name="settings_root_mode_reset_confirm">重置本地终端</string>
     <string name="chat_bg_tasks_running">后台任务 %1$d 个运行中 · %2$s</string>
+    <string name="chat_subagents_running">子代理 %1$d 个运行中 · %2$s</string>
+    <string name="chat_bg_combined_running">子代理 %1$d 个 · 后台任务 %2$d 个运行中 · %3$s</string>
+    <string name="chat_subagent_calling_tool">正在调用 %1$s</string>
+    <string name="chat_bg_stop_subagent">停止子代理</string>
+    <string name="chat_bg_stop_task">停止后台任务</string>
     <string name="settings_backup">备份与还原</string>
     <string name="settings_sponsor">赞助</string>
     <string name="settings_about">关于</string>
@@ -705,6 +713,8 @@
     <string name="update_channel_stable_desc">仅检测正式版更新</string>
     <string name="update_channel_latest">预览版</string>
     <string name="update_channel_latest_desc">除正式版外，还检测预览版（RC）更新</string>
+    <string name="update_channel_beta">Beta 滚动版</string>
+    <string name="update_channel_beta_desc">跟踪最新主线开发构建（beta-latest）</string>
     <string name="about_no_changelog">暂无更新说明</string>
     <string name="about_update_mirror">下载镜像源</string>
     <string name="about_update_mirror_desc">加速更新包下载；留空表示直连 GitHub</string>
@@ -1138,6 +1148,27 @@
     <!-- Checkpoint & Rewind -->
     <string name="checkpoint_rewind_title">检查点与撤销</string>
     <string name="checkpoint_target_prompt">目标消息：%1$s</string>
+    <string name="checkpoint_inspect_diff">查看改动并按文件回滚</string>
+    <string name="checkpoint_inspect_diff_desc">逐文件预览行级 Diff，只撤销不需要的单个文件改动</string>
+    <string name="checkpoint_diff_title">文件改动与精准回滚</string>
+    <string name="checkpoint_diff_loading">正在计算文件改动…</string>
+    <string name="checkpoint_diff_empty">该检查点之后没有可追溯的文件改动</string>
+    <string name="checkpoint_diff_summary_files">共 %1$d 个文件</string>
+    <string name="checkpoint_diff_badge_create">新建</string>
+    <string name="checkpoint_diff_badge_modify">修改</string>
+    <string name="checkpoint_diff_badge_restored">已还原</string>
+    <string name="checkpoint_diff_revert_action">还原</string>
+    <string name="checkpoint_diff_revert_confirm_title">还原该文件？</string>
+    <string name="checkpoint_diff_revert_confirm_modify">将把 %1$s 覆盖回本轮对话前的快照内容，其他文件与对话记录保持不变。</string>
+    <string name="checkpoint_diff_revert_confirm_create">将删除本轮新建的文件 %1$s，其他文件与对话记录保持不变。</string>
+    <string name="checkpoint_diff_revert_success">已还原 %1$s</string>
+    <string name="checkpoint_diff_revert_conflict">已跳过 %1$s：快照之后存在本会话未见过的外部修改</string>
+    <string name="checkpoint_diff_revert_failed">无法还原 %1$s（快照记录不存在）</string>
+    <string name="checkpoint_diff_external_conflict">含外部修改</string>
+    <string name="checkpoint_diff_identical_hint">当前磁盘内容已与检查点快照一致，无需还原。</string>
+    <string name="checkpoint_diff_too_large_short">大文件 / 二进制</string>
+    <string name="checkpoint_diff_too_large_hint">文件过大或为二进制文件，已跳过逐行 Diff 预览，但仍可直接点击「还原」恢复快照。</string>
+    <string name="checkpoint_diff_truncated_hint">差异行过多，仅预览前 200 行</string>
     <string name="checkpoint_restore_code_and_conversation">恢复代码与对话</string>
     <string name="checkpoint_restore_code_and_conversation_desc">将代码与对话均回滚至此检查点之前</string>
     <string name="checkpoint_restore_conversation">仅恢复对话</string>
@@ -2109,6 +2140,7 @@
 
     <!-- Terminal -->
     <string name="terminal_title">终端</string>
+    <string name="terminal_root_badge">ROOT</string>
     <string name="terminal_prepare_error_unknown">未知错误</string>
     <string name="terminal_start_failed">无法启动终端：\n%1$s</string>
     <string name="terminal_backend_unsupported">当前执行后端「%1$s」不支持终端</string>

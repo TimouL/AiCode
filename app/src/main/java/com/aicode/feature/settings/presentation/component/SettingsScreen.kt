@@ -1699,7 +1699,9 @@ fun SettingsScreen(
                         shizukuState = shizukuState,
                         onRequestShizukuPermission = { shizukuViewModel.requestPermission() },
                         onOpenShizuku = { shizukuViewModel.openShizukuApp() },
-                        onRefreshShizuku = { shizukuViewModel.refresh() }
+                        onRefreshShizuku = { shizukuViewModel.refresh() },
+                        hasOpenLocalTerminals = { viewModel.hasOpenLocalTerminals() },
+                        onResetLocalTerminals = { viewModel.resetLocalTerminals() }
                     )
                 }
                 SettingsSection.BackgroundRun -> BackgroundRunSection(

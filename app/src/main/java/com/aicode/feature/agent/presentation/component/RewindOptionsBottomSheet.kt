@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.sp
 import com.aicode.R
 import com.aicode.core.theme.Spacing
 import compose.icons.FeatherIcons
+import compose.icons.feathericons.Eye
 import compose.icons.feathericons.FileText
 import compose.icons.feathericons.MessageSquare
 import compose.icons.feathericons.RotateCcw
@@ -39,7 +40,8 @@ enum class RewindOption {
 fun RewindOptionsBottomSheet(
     promptSnippet: String,
     onOptionSelected: (RewindOption) -> Unit,
-    onDismissRequest: () -> Unit
+    onDismissRequest: () -> Unit,
+    onInspectChanges: (() -> Unit)? = null
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
@@ -70,6 +72,18 @@ fun RewindOptionsBottomSheet(
             }
 
             Spacer(modifier = Modifier.height(Spacing.md))
+
+            if (onInspectChanges != null) {
+                OptionRow(
+                    icon = FeatherIcons.Eye,
+                    title = stringResource(R.string.checkpoint_inspect_diff),
+                    description = stringResource(R.string.checkpoint_inspect_diff_desc),
+                    onClick = {
+                        onDismissRequest()
+                        onInspectChanges()
+                    }
+                )
+            }
 
             OptionRow(
                 icon = FeatherIcons.RotateCcw,

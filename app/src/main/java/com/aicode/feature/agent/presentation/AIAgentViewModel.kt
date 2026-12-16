@@ -22,6 +22,7 @@ import com.aicode.core.util.GitIgnoreMatcher
 import com.aicode.core.util.toUserMessage
 import com.aicode.feature.agent.data.local.dao.AgentMessageDao
 import com.aicode.feature.agent.domain.checkpoint.CheckpointManager
+import com.aicode.feature.agent.domain.checkpoint.SingleFileRestoreOutcome
 import com.aicode.feature.agent.data.local.dao.CheckpointDao
 import com.aicode.feature.agent.data.local.dao.ChatSessionDao
 import com.aicode.feature.agent.data.local.dao.TodoItemDao
@@ -1686,6 +1687,44 @@ class AIAgentViewModel @Inject constructor(
         combine(terminalSessionManager.tabs, terminalSessionManager.revision) { tabs, _ ->
             tabs.filter { it.isBackground && it.runState is RunState.Running }
         }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    /**
+     * 当前会话名下正在运行的子代理列表（含当前执行的工具名与启动时间），
+     * 供输入框上方的状态提示条聚合展示，并支持一键跳转与终止。
+     */
+    val runningSubAgents: StateFlow<List<RunningSubAgentSummary>> = combine(
+        _currentSessionId,
+        subSessionsByParent,
+        agentRunManager.agentStates,
+        agentRunManager.runningTools
+    ) { currentId, byParent, states, tools ->
+        if (currentId == null) return@combine emptyList()
+        byParent[currentId].orEmpty()
+            .filter { sub ->
+                val st = states[sub.id]
+                st is AgentUIState.Loading || st is AgentUIState.Streaming
+            }
+            .map { sub ->
+                val activeTool = tools[sub.id]?.values?.lastOrNull()?.toolName?.takeIf { it.isNotBlank() }
+                RunningSubAgentSummary(
+                    sessionId = sub.id,
+                    title = sub.title,
+                    subagentType = sub.subagentType,
+                    activeToolName = activeTool,
+                    startedAt = sub.createdAt
+                )
+            }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    /** 将指定后台终端标签设为当前活动标签（配合页面跳转直接定位该终端）。 */
+    fun activateBackgroundTask(tabId: String) {
+        terminalSessionManager.activate(tabId)
+    }
+
+    /** 终止并关闭指定后台终端任务。 */
+    fun stopBackgroundTask(tabId: String) {
+        terminalSessionManager.closeTab(tabId)
+    }
 
     /** 当前会话的持续目标（goal）快照；null 表示未设定目标。 */
     val currentSessionGoal: StateFlow<SessionGoalUi?> = currentSessionState
@@ -3387,6 +3426,97 @@ class AIAgentViewModel @Inject constructor(
 
     fun dismissRewindMenu() {
         _targetRewindMessageId.value = null
+    }
+
+    private val _checkpointDiffState = MutableStateFlow<CheckpointDiffSheetState?>(null)
+    val checkpointDiffState: StateFlow<CheckpointDiffSheetState?> = _checkpointDiffState.asStateFlow()
+
+    /**
+     * 打开指定消息对应检查点的「文件改动 Diff 汇总与单文件回滚」面板。
+     */
+    fun openCheckpointDiff(messageId: String, promptSnippet: String) = viewModelScope.launch {
+        val sessionId = _currentSessionId.value ?: return@launch
+        dismissRewindMenu()
+        val checkpoint = checkpointDao.getCheckpointBySessionAndMessage(sessionId, messageId)
+        if (checkpoint == null) {
+            _checkpointDiffState.value = CheckpointDiffSheetState(
+                sessionId = sessionId,
+                checkpointId = null,
+                promptSnippet = promptSnippet,
+                loading = false,
+                files = emptyList()
+            )
+            return@launch
+        }
+        _checkpointDiffState.value = CheckpointDiffSheetState(
+            sessionId = sessionId,
+            checkpointId = checkpoint.id,
+            promptSnippet = promptSnippet,
+            loading = true
+        )
+        val diffs = runCatching {
+            checkpointManager.getCheckpointFileDiffs(sessionId, checkpoint.id)
+        }.getOrElse { e ->
+            FileLogger.e("AIAgentViewModel", "读取检查点 Diff 失败: cp=${checkpoint.id}", e)
+            emptyList()
+        }
+        if (_checkpointDiffState.value?.checkpointId == checkpoint.id) {
+            _checkpointDiffState.value = _checkpointDiffState.value?.copy(
+                loading = false,
+                files = diffs
+            )
+        }
+    }
+
+    fun dismissCheckpointDiff() {
+        _checkpointDiffState.value = null
+    }
+
+    /**
+     * 对当前打开的检查点 Diff 面板中的单个文件执行精准还原，并刷新列表状态。
+     */
+    fun restoreSingleCheckpointFile(filePath: String) = viewModelScope.launch {
+        val state = _checkpointDiffState.value ?: return@launch
+        val checkpointId = state.checkpointId ?: return@launch
+        if (state.restoringFilePath != null) return@launch
+
+        _checkpointDiffState.value = state.copy(
+            restoringFilePath = filePath,
+            statusMessage = null,
+            isError = false
+        )
+        val targetDisplay = state.files.firstOrNull { it.filePath == filePath }?.displayPath ?: filePath
+        val outcome = runCatching {
+            checkpointManager.restoreSingleFile(state.sessionId, checkpointId, filePath)
+        }.onFailure { e ->
+            FileLogger.e("AIAgentViewModel", "单文件还原失败: path=$filePath", e)
+        }.getOrNull()
+
+        val refreshed = if (outcome == SingleFileRestoreOutcome.RESTORED) {
+            runCatching {
+                checkpointManager.getCheckpointFileDiffs(state.sessionId, checkpointId)
+            }.getOrDefault(state.files)
+        } else {
+            state.files
+        }
+
+        val (message, isError) = when (outcome) {
+            SingleFileRestoreOutcome.RESTORED ->
+                context.getString(R.string.checkpoint_diff_revert_success, targetDisplay) to false
+            SingleFileRestoreOutcome.SKIPPED_CONFLICT ->
+                context.getString(R.string.checkpoint_diff_revert_conflict, targetDisplay) to true
+            SingleFileRestoreOutcome.NOT_FOUND, null ->
+                context.getString(R.string.checkpoint_diff_revert_failed, targetDisplay) to true
+        }
+
+        if (_checkpointDiffState.value?.checkpointId == checkpointId) {
+            _checkpointDiffState.value = _checkpointDiffState.value?.copy(
+                files = refreshed,
+                restoringFilePath = null,
+                statusMessage = message,
+                isError = isError
+            )
+        }
     }
 
     fun executeRewindOption(

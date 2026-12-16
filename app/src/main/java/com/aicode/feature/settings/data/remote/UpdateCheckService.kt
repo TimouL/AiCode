@@ -76,6 +76,10 @@ class UpdateCheckService @Inject constructor(
                         .getOrNull()
                         ?: return@use UpdateCheckResult.Error(context.getString(R.string.about_parse_version_failed))
 
+                    if (channel == UpdateChannel.BETA) {
+                        return@use checkBetaRelease(array, currentVersion)
+                    }
+
                     val releases = array.mapNotNull { el ->
                         val obj = el.asJsonObject
                         val tag = obj.get("tag_name")?.asString ?: return@mapNotNull null
@@ -109,6 +113,59 @@ class UpdateCheckService @Inject constructor(
                 }
             }.getOrElse { UpdateCheckResult.Error(it.message ?: context.getString(R.string.about_network_error)) }
         }
+
+    /**
+     * 检查 `beta-latest` 滚动预发布：通过提交短 hash 判断远端 Beta 包是否不同于当前版本。
+     *
+     * 滚动预发布的 tag 固定为 `beta-latest`（非语义版本号），每次 `main` 推送都会原地覆盖
+     * APK 资产（`aicode-universal-beta-<sha7>.apk`）与 Release 说明里的 commit SHA。
+     */
+    private fun checkBetaRelease(
+        array: com.google.gson.JsonArray,
+        currentVersion: String
+    ): UpdateCheckResult {
+        val betaObj = array.firstNotNullOfOrNull { el ->
+            val obj = runCatching { el.asJsonObject }.getOrNull() ?: return@firstNotNullOfOrNull null
+            val tag = obj.get("tag_name")?.asString ?: return@firstNotNullOfOrNull null
+            if (tag.equals(BETA_ROLLING_TAG, ignoreCase = true)) obj else null
+        } ?: return UpdateCheckResult.UpToDate
+
+        val assets = parseAssets(betaObj)
+        val abiToken = preferredAbiToken(Build.SUPPORTED_ABIS.toList())
+        val selectedAsset = selectUpdateAsset(assets, BETA_ROLLING_TAG, abiToken)
+            ?: assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
+        val title = betaObj.get("name")?.asString.orEmpty()
+        val notes = betaObj.get("body")?.asString.orEmpty()
+
+        val remoteHash = extractBetaReleaseHash(selectedAsset?.name, title, notes)
+        val localHash = extractVersionCommitHash(currentVersion)
+        if (remoteHash != null && localHash != null && isSameCommitHash(localHash, remoteHash)) {
+            return UpdateCheckResult.UpToDate
+        }
+        // 没有可用 APK 且也没法识别出 commit 时不误报新版本
+        if (selectedAsset == null && remoteHash == null) {
+            return UpdateCheckResult.UpToDate
+        }
+
+        val displayTitle = if (remoteHash != null) "$BETA_ROLLING_TAG ($remoteHash)" else BETA_ROLLING_TAG
+        val changelogBody = if (notes.isBlank()) {
+            context.getString(R.string.about_no_changelog)
+        } else {
+            cleanMarkdown(notes.trim())
+        }
+        val update = VersionUpdate(
+            tag = BETA_ROLLING_TAG,
+            changelog = changelogBody,
+            asset = selectedAsset
+        )
+        return UpdateCheckResult.NewVersion(
+            UpdateInfo(
+                latestTag = BETA_ROLLING_TAG,
+                changelog = "$displayTitle\n$changelogBody",
+                updates = listOf(update)
+            )
+        )
+    }
 
     private fun toVersionUpdate(release: ReleaseInfo): VersionUpdate {
         val notes = release.notes.trim()
@@ -170,6 +227,37 @@ class UpdateCheckService @Inject constructor(
                 .build()
         }
     }
+}
+
+/** 滚动 Beta 预发布的固定 Tag 名（与 `.github/workflows/beta.yml` 保持一致）。 */
+const val BETA_ROLLING_TAG = "beta-latest"
+
+private val VERSION_COMMIT_REGEX = Regex("""\+(?:g)?([0-9a-fA-F]{7,40})""")
+private val BETA_APK_HASH_REGEX = Regex("""beta-([0-9a-fA-F]{7,40})\.apk$""", RegexOption.IGNORE_CASE)
+private val BETA_COMMIT_BODY_REGEX = Regex("""Commit:\s*`?([0-9a-fA-F]{7,40})`?""", RegexOption.IGNORE_CASE)
+private val BETA_TITLE_HASH_REGEX = Regex("""\(([0-9a-fA-F]{7,40})\)""")
+
+/** 从 `versionName`（如 `1.14.0-dev.3+f79dbca` 或 `1.14.0-dev.3+gf79dbca-dirty`）提取提交 hash。 */
+internal fun extractVersionCommitHash(versionName: String): String? =
+    VERSION_COMMIT_REGEX.find(versionName)?.groupValues?.get(1)?.lowercase()
+
+/** 从 `beta-latest` Release 的 APK 名、标题或正文中提取远端提交 hash。 */
+internal fun extractBetaReleaseHash(assetName: String?, title: String, body: String): String? {
+    if (!assetName.isNullOrBlank()) {
+        BETA_APK_HASH_REGEX.find(assetName)?.groupValues?.get(1)?.let { return it.lowercase() }
+    }
+    BETA_COMMIT_BODY_REGEX.find(body)?.groupValues?.get(1)?.let { return it.lowercase() }
+    BETA_TITLE_HASH_REGEX.find(title)?.groupValues?.get(1)?.let { return it.lowercase() }
+    return null
+}
+
+/** 按共同前缀比较两个 git commit hash（兼容 7 位短 sha 与 40 位完整 sha）。 */
+internal fun isSameCommitHash(localHash: String, remoteHash: String): Boolean {
+    val a = localHash.trim().lowercase()
+    val b = remoteHash.trim().lowercase()
+    if (a.length < 7 || b.length < 7) return false
+    val minLen = minOf(a.length, b.length)
+    return a.substring(0, minLen) == b.substring(0, minLen)
 }
 
 /**

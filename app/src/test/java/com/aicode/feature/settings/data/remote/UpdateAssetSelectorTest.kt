@@ -1,7 +1,9 @@
 package com.aicode.feature.settings.data.remote
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class UpdateAssetSelectorTest {
@@ -110,5 +112,64 @@ class UpdateAssetSelectorTest {
             )
         )
         assertNull(selectUpdateAsset(emptyList(), "v1.12.0-rc4", "arm64"))
+    }
+
+    // ---- Beta rolling update helpers ----
+
+    @Test
+    fun selectUpdateAsset_matchesBetaUniversalApk() {
+        val assets = listOf(
+            asset("aicode-universal-beta-f79dbca-mapping.txt"),
+            asset("aicode-universal-beta-f79dbca.apk")
+        )
+        assertEquals(
+            "aicode-universal-beta-f79dbca.apk",
+            selectUpdateAsset(assets, BETA_ROLLING_TAG, "arm64")?.name
+        )
+    }
+
+    @Test
+    fun extractVersionCommitHash_parsesDevAndDirtyFormats() {
+        assertEquals("f79dbca", extractVersionCommitHash("1.14.0-dev.5+f79dbca"))
+        assertEquals("04bc2fa", extractVersionCommitHash("1.14.0-dev.2+g04bc2fa-dirty"))
+        assertEquals("abcdef1", extractVersionCommitHash("1.7.0-dev+abcdef1"))
+        assertNull(extractVersionCommitHash("1.14.0"))
+        assertNull(extractVersionCommitHash("1.14.0-rc1"))
+    }
+
+    @Test
+    fun extractBetaReleaseHash_prefersAssetThenBodyThenTitle() {
+        assertEquals(
+            "f79dbca",
+            extractBetaReleaseHash(
+                assetName = "aicode-universal-beta-f79dbca.apk",
+                title = "Beta Latest (1111111)",
+                body = "- Commit: `2222222`"
+            )
+        )
+        assertEquals(
+            "f79dbcae51a5bb0adf75d6779ac4c223df6fba7a",
+            extractBetaReleaseHash(
+                assetName = null,
+                title = "Beta Latest",
+                body = "- Commit: `f79dbcae51a5bb0adf75d6779ac4c223df6fba7a`"
+            )
+        )
+        assertEquals(
+            "3c979ef",
+            extractBetaReleaseHash(
+                assetName = null,
+                title = "Beta Latest (3c979ef)",
+                body = ""
+            )
+        )
+    }
+
+    @Test
+    fun isSameCommitHash_matchesPrefixAcrossLengths() {
+        assertTrue(isSameCommitHash("f79dbca", "f79dbcae51a5bb0adf75d6779ac4c223df6fba7a"))
+        assertTrue(isSameCommitHash("F79DBCAE", "f79dbca"))
+        assertFalse(isSameCommitHash("3c979ef", "f79dbca"))
+        assertFalse(isSameCommitHash("short", "short123"))
     }
 }

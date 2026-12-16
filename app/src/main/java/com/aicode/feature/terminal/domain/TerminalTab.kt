@@ -60,7 +60,9 @@ class TerminalTab(
     val client: com.termux.terminal.TerminalSessionClient? = null,
     runState: RunState,
     /** 标签创建时间，供「后台任务运行中」提示条显示已运行时长。 */
-    val startedAt: Long = System.currentTimeMillis()
+    val startedAt: Long = System.currentTimeMillis(),
+    /** 启动该终端标签时是否开启了宿主机真 Root 模式（仅本地 PRoot 终端可能为 true）。 */
+    val isRootMode: Boolean = false
 ) {
     var title: String = title
         internal set
